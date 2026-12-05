@@ -68,13 +68,36 @@ deployment variable is absent, the defaults are index `1` and mountpoint ID
 | `MOONCAKE_KVCS_EFC_CONFIG` | unset |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB |
-| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes |
+| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 1024 bytes |
 | `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 |
 | `MOONCAKE_KVCS_GET_WORKERS` | 32 |
 | `MOONCAKE_KVCS_SET_WORKERS` | 4 |
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 8 |
 | `MOONCAKE_KVCS_READ_WINDOW` | 8 |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 ms |
+| `MOONCAKE_KVCS_SYNC_WRITE` | true |
+
+Set `MOONCAKE_KVCS_SYNC_WRITE=false` to stop forcing a DFS replica on every
+put and rely only on the offload pipeline (DRAM eviction) to move data to
+KVCS. Puts then follow the caller's `dfs_replica_num` (default zero); a
+caller that explicitly requests DFS replicas still writes them
+synchronously. This lowers put latency but leaves a durability window until
+the offload heartbeat writes the data.
+
+### `MOONCAKE_KVCS_MAX_VALUE_SIZE` must match the model's KV block size
+
+The default 4 MiB covers Qwen 7B/8B-class GQA models (a 16-token block of
+Qwen2.5-7B is ~896 KiB). Larger models or MHA (no GQA) architectures
+produce per-block values that exceed 4 MiB. The adapter rejects oversize
+values: a synchronous put fails, and an offload attempt drops the data. Set
+this to at least `layers x kv_heads x 2 x head_dim x 2 x block_size` bytes
+for your model.
+
+This value also drives IOV shared-memory allocation:
+`workers x max_keys_per_batch x max_value_size` is reserved at startup.
+The default reserves ~1.4 GB; doubling the value doubles the reservation.
+The driver logs the estimate at startup. Reduce worker counts or batch depth
+if shm is constrained.
 
 The three worker settings size pools inside the KVCS low-level SDK client
 (EFC), not DFS and not the Mooncake store server: GET dispatches read ring
@@ -110,9 +133,9 @@ reserves `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` times
 startup. With the defaults that is 1408 MiB across 44 workers. The adapter read
 window reserves nothing here. Lower the worker counts, the batch depth, or the
 value ceiling on deployments with a smaller shm budget.
-`MOONCAKE_KVCS_MAX_VALUE_SIZE` is a split threshold as well as a shm input:
-objects above it take the manifest path, so raising it trades shm for
-fewer split writes rather than for read bandwidth.
+`MOONCAKE_KVCS_MAX_VALUE_SIZE` is a hard per-object limit as well as a shm
+input: the adapter rejects larger values instead of splitting them, so
+raising it buys larger model blocks, not read bandwidth.
 
 Completed sub-batches release matching in-flight DFS readers without waiting
 for unrelated sub-batches. Each consumer is validated and scatter destinations

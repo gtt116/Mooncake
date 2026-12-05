@@ -28,7 +28,9 @@ namespace {
 struct Config {
     std::string socket = "/var/run/kvcs/efc-grpc.sock";
     uint64_t max_value_size = 4ULL * 1024 * 1024;
-    uint32_t max_key_size = kKvcsDefaultMaxKeySize;
+    // vLLM block keys are ~190 chars; the hex provider key doubles that, so
+    // the 256B default rejects every vLLM object. Use the ABI maximum.
+    uint32_t max_key_size = kKvcsMaxKeySize;
     int max_keys_per_batch = 8;
     // These size worker pools inside the KVCS low-level SDK client (EFC),
     // not Mooncake and not DFS: GET dispatches read ring I/O, SET dispatches
