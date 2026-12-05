@@ -216,6 +216,7 @@ design/architecture
 design/transfer-engine/index
 design/tent/overview
 design/store/mooncake-store
+design/store/kvcs-backend
 design/store/store-rs/index
 design/mooncake-backend-pg
 design/mooncake-ep
