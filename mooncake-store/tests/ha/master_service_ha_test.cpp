@@ -5158,7 +5158,7 @@ TEST_F(MasterServiceBatchRecordE2ETest, KvcsPutAndRemovePersistAtomicIntents) {
     const auto client = mounted.client_id;
     const std::string key = "kvcs-atomic";
     ReplicateConfig cfg;
-    cfg.dfs_soft_pin_ttl_ms = 0;
+    cfg.dfs_soft_pin_ttl_ms = 60000;
     auto started = service.PutStart(client, key, kDefaultTenant, 1024, cfg);
     ASSERT_TRUE(started);
     KvcsExchange req;
@@ -5182,6 +5182,7 @@ TEST_F(MasterServiceBatchRecordE2ETest, KvcsPutAndRemovePersistAtomicIntents) {
     ASSERT_TRUE(state);
     EXPECT_EQ(state->action, KvcsAction::Write);
     EXPECT_EQ(state->source, started->front().id);
+    EXPECT_EQ(state->pin_ms, 60000u);
     req = {};
     req.credit = 4096;
     auto work = service.ExchangeKvcsTasks(client, req);
@@ -5200,6 +5201,7 @@ TEST_F(MasterServiceBatchRecordE2ETest, KvcsPutAndRemovePersistAtomicIntents) {
     state = struct_pack::deserialize<KvcsState>(batch.entries[1].payload);
     ASSERT_TRUE(state);
     EXPECT_EQ(state->action, KvcsAction::None);
+    EXPECT_GT(state->pin_ms, 60000u);
     ASSERT_TRUE(service.Remove(key, kDefaultTenant, true));
     ReadBatchEventually(storage, 4, batch);
     ASSERT_EQ(batch.entries.size(), 2u);

@@ -70,6 +70,14 @@ M 表示 MEMORY，K 表示已提交的 KVCS 副本。每个 key 最多一个逻�
 
 只有明确的单对象缺失才按读取时的 Master `view_version` 和副本 ID [清理 K 元数据](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L5293-L5310)，不再发物理删除。将 [KVCS_NAMESPACE_NOT_FOUND](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L77-L86) 归为服务异常。
 
+### 重要 key 的 DFS soft-pin
+
+[v0.3.14 的对象级 soft-pin](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L165-L188) 同时影响内存和 [KVCS 淘汰](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L449-L455)。保留其语义，另给写入方一个只保护 K 的选项 `ReplicateConfig.dfs_soft_pin_ttl_ms`。
+
+- 默认不加保护。正值随 `WRITE` 传递，首次发布 K 时开始计时。`KvcsManager` 在 K 的 LRU 条目上记录到期时间。读取、重复 Put、回迁均不续期。到期后按普通 K 参与淘汰。
+- KVCS 先按 LRU 淘汰普通 K，仍需回收时才按 `allow_evict_soft_pinned_objects` 决定是否淘汰保护期内的 K。M 可独立淘汰，回迁得到的 M 不继承 DFS soft-pin。
+- 该选项只影响水位淘汰。重要 key 如需确认下沉成功，可同时选同步写。显式 Remove、已发出的旧删除和后端丢失仍可能使 K 消失。
+
 ## 4. 任务与并发
 
 新增批量 RPC `ExchangeKvcsTasks`。Worker 周期上报完成结果、命中及可接收字节数，Master 返回任务。空闲时也轮询。
@@ -81,6 +89,8 @@ M 表示 MEMORY，K 表示已提交的 KVCS 副本。每个 key 最多一个逻�
 ## 5. Master HA 与 OpLog
 
 沿用 `PUT_END` 记录变更后所有已提交副本，最后一个副本移除时写 `REMOVE`。待完成操作表按逻辑 key 保存当前 `WRITE` 或 `DELETE`、操作标识和相关副本 ID。操作标识仅用于区分新旧请求，不参与 KVCS key 编码。
+
+申请 DFS soft-pin 时，`WRITE` 记录请求的 TTL，发布 K 后 `PUT_END` 和快照保存绝对到期时间。切主按剩余时间恢复，移除 K 时清除。原[对象级 soft-pin](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/store/mooncake-store.md#L435-L449) 仍只在运行时生效。
 
 用 [OrderedOpLogWriter::CommitBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/ha/oplog/ordered_oplog_writer.h#L90-L108) 原子提交对象和操作表的变化，同一 key 按序生效。
 
@@ -131,6 +141,7 @@ Master 主备和 Client 在 KVCS 初始化时共用同一解析函数。未设�
 | 批量中同时有已存在、缺失和查询失败的 key | 只有缺失项进入写请求，写前删除次数为零。超时重试、并发冲突不重复发布。 |
 | 延迟 KVCS、队列饱和、重启全部 Client | 异步 Put 不等待 KVCS，同步写不降级。已提交 K 可读，任务引用最终释放。 |
 | 分别压满两层，再并发读取热点 K | 两层独立回收，仅有 K 也可淘汰。同一轮命中只触发一次回迁，后续命中 M。 |
+| 同时写入普通 key 和仅设 DFS soft-pin 的重要 key | 重要 key 的 M 可淘汰，K 优先保留。读、回迁和切主不延长 TTL，到期后恢复普通优先级。 |
 | 同名重建后旧删除才完成 | 旧任务不再重试，旧回调不能修改当前元数据。若 K 实际丢失，保留 M 或返回 miss，禁止再次物理删除。 |
 | 在写入、发布、删除的持久化边界切主，注入迟到回调 | 旧请求无法提交或撤销新分配，未完成清理可从快照和 OpLog 恢复。 |
 | 关闭 KVCS 或压满 KVCS 队列 | 非 KVCS 读写、SSD 下沉、普通 DFS、COPY/MOVE、节点下线和 HA 回归通过。 |

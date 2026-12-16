@@ -25,9 +25,10 @@ class KvcsManager final {
                            bool enabled, double high, double low);
     DfsUsageSnapshot Usage() const;
     std::vector<std::pair<std::string, uint64_t>> Refresh();
-    void Track(const std::string& key, uint64_t id, uint64_t size);
+    void Track(const std::string& key, uint64_t id, uint64_t size,
+               uint64_t until);
     bool Hit(const std::string& key, uint64_t id);
-    bool CanEvict(const std::string& key, uint64_t id) const;
+    bool CanEvict(const std::string& key, uint64_t id, bool fallback) const;
     static uint64_t Now();
     static uint64_t Expiry(uint64_t ttl);
 
@@ -35,6 +36,7 @@ class KvcsManager final {
     friend class MasterService;
     struct Front {
         KvcsFence fence;
+        uint64_t ttl;
         bool sync;
         bool fenced;
         uint64_t expires;
@@ -52,7 +54,7 @@ class KvcsManager final {
         uint64_t deleting_bytes = 0;
     };
     struct Entry {
-        uint64_t id, size;
+        uint64_t id, size, pin_until;
         std::list<std::string>::iterator position;
         std::vector<uint64_t> hits;
     };

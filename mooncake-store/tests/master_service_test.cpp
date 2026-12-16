@@ -271,7 +271,7 @@ TEST_F(MasterServiceTest, KvcsAsyncWriteFencesStaleWorkerAndPreservesMemory) {
     const std::string key = "async";
     auto tenant = TenantId::Default();
     ReplicateConfig config;
-    config.dfs_soft_pin_ttl_ms = 0;
+    config.dfs_soft_pin_ttl_ms = 5000;
     auto start = service.PutStart(client, key, tenant, 64, config);
     ASSERT_TRUE(start);
     ASSERT_EQ(start->size(), 1u);
@@ -376,6 +376,57 @@ TEST_F(MasterServiceTest, KvcsRecoversDeleteWithoutLiveReplica) {
     EXPECT_EQ(task.action, KvcsAction::Delete);
     EXPECT_EQ(task.key, "removed");
     EXPECT_FALSE(service.GetReplicaList("removed", TenantId::Default()));
+}
+
+TEST_F(MasterServiceTest, KvcsOnlySoftPinAndWatermark) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(1)
+                      .set_allow_evict_soft_pinned_objects(false)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    const auto client = generate_uuid();
+    const auto tenant = TenantId::Default();
+    auto driver = std::make_unique<KvcsWatermarkDriver>(
+        std::make_shared<KvcsWatermarkDriverState>());
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(1, std::move(driver)), true, 0.9,
+        0.7);
+    ReplicateConfig cfg;
+    cfg.replica_num = 0;
+    cfg.dfs_replica_num = 1;
+    for (std::string key : {"pinned", "cold", "next"}) {
+        cfg.dfs_soft_pin_ttl_ms = key == "pinned" ? 60000 : 0;
+        auto start = service.PutStart(client, key, tenant, 64, cfg);
+        ASSERT_TRUE(start);
+        KvcsExchange end;
+        end.finalize.push_back({key, *start->front().kvcs_fence, std::nullopt});
+        ASSERT_EQ(service.ExchangeKvcsTasks(client, end)->results.at(0),
+                  ErrorCode::OK);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_TRUE(service.GetReplicaList("pinned", tenant));
+    EXPECT_FALSE(service.GetReplicaList("cold", tenant));
+    KvcsExchange poll;
+    poll.credit = 64;
+    const auto worker = generate_uuid();
+    auto work = service.ExchangeKvcsTasks(worker, poll);
+    ASSERT_TRUE(work);
+    ASSERT_EQ(work->tasks.size(), 1u);
+    EXPECT_EQ(work->tasks.front().key, "cold");
+
+    // A failed delete no longer covers the watermark deficit.
+    const auto& task = work->tasks.front();
+    KvcsExchange failed;
+    failed.completed.push_back(
+        {task.key, task.fence, ErrorCode::DFS_SERVICE_UNAVAILABLE});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(worker, failed));
+    peer.RefreshKvcsDfsUsageForTesting();
+    auto next = service.ExchangeKvcsTasks(worker, poll);
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->tasks.size(), 1u);
+    EXPECT_EQ(next->tasks.front().key, "next");
 }
 
 TEST_F(MasterServiceTest, KvcsLateFinalizeCannotTouchRecreatedKey) {

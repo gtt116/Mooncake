@@ -22,8 +22,11 @@ invalidate a committed replica.
 
 The Master evicts DFS independently of DRAM. Capacity comes from the selected
 `kvcs_ll_mp_stat` row. Index 0 denotes the whole pool. The existing DFS
-eviction switch, interval and watermarks apply. Successful foreground DFS
-reads can promote a hot object to DRAM while keeping DFS.
+eviction switch, interval and watermarks apply. A positive
+`ReplicateConfig.dfs_soft_pin_ttl_ms` protects only the DFS copy from normal
+watermark eviction, starting at publication. The existing soft-pin fallback
+policy still applies. Successful foreground DFS reads can promote a hot
+object to DRAM while keeping DFS.
 
 ## Settings
 
@@ -46,7 +49,7 @@ reads can promote a hot object to DRAM while keeping DFS.
 
 Upgrade all Masters and clients together before enabling the backend. OpLog
 batches containing a replica image and a KVCS operation require room for at
-least two entries. A standby restores pending writes and deletes.
-Worker assignments and heat are transient.
+least two entries. A standby restores pending writes, deletes and absolute
+DFS pin deadlines. Worker assignments and heat are transient.
 An ambiguous write timeout leaves a cleanup record for investigation because
 a late write can still recreate the object.

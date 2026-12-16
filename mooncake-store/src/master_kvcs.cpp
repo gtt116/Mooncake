@@ -70,10 +70,10 @@ MasterService::KvcsSequence MasterService::BeginKvcs(
     if (descriptors.empty()) return tl::unexpected(ErrorCode::INVALID_PARAMS);
     auto& k = *kvcs_;
     std::lock_guard lock(k.mutex_);
-    KvcsManager::Front front{k.Fence(descriptors.front().id),
-                             config.dfs_replica_num != 0,
-                             config.dfs_soft_pin_ttl_ms.has_value(),
-                             KvcsManager::Expiry(kTaskTtlMs)};
+    KvcsManager::Front front{
+        k.Fence(descriptors.front().id), config.dfs_soft_pin_ttl_ms.value_or(0),
+        config.dfs_replica_num != 0, config.dfs_soft_pin_ttl_ms.has_value(),
+        KvcsManager::Expiry(kTaskTtlMs)};
     uint64_t seq = 0;
     if (front.sync) {
         auto dfs = std::ranges::find_if(
@@ -85,7 +85,7 @@ MasterService::KvcsSequence MasterService::BeginKvcs(
                         dfs->id,
                         dfs->get_dfs_descriptor().object_size,
                         front.expires,
-                        0,
+                        front.ttl,
                         true};
         auto saved = PersistKvcs(key, write);
         if (!saved) return tl::unexpected(saved.error());
@@ -113,7 +113,12 @@ MasterService::KvcsSequence MasterService::CommitKvcs(
     auto size = metadata.TotalLength();
     KvcsManager::Work work;
     Replica* source = nullptr;
-    if (!dfs && k.Room(size) && k.Current(front.fence)) {
+    if (dfs) {
+        auto entry = k.entries_.find(key);
+        work.state.pin_ms = entry != k.entries_.end()
+                                ? entry->second.pin_until
+                                : KvcsManager::Expiry(front.ttl);
+    } else if (k.Room(size) && k.Current(front.fence)) {
         work.task.key = key;
         work.task.size = size;
         work.task.action = KvcsAction::Write;
@@ -123,8 +128,12 @@ MasterService::KvcsSequence MasterService::CommitKvcs(
                    BindKvcsMemory(r, work.task, work.worker);
         });
         if (source) {
-            work.state = {KvcsAction::Write, k.Next(), source->id(), size,
-                          KvcsManager::Expiry(kTaskTtlMs)};
+            work.state = {KvcsAction::Write,
+                          k.Next(),
+                          source->id(),
+                          size,
+                          KvcsManager::Expiry(kTaskTtlMs),
+                          front.ttl};
             work.task.source = source->id();
             work.task.target = work.state.operation;
         }
@@ -146,7 +155,7 @@ MasterService::KvcsSequence MasterService::CommitKvcs(
     } else if (dfs) {
         k.Drop(key);
         lock.unlock();
-        k.Track(key, dfs->id(), size);
+        k.Track(key, dfs->id(), size, work.state.pin_ms);
     }
     return saved;
 }
@@ -192,7 +201,7 @@ void MasterService::RestoreKvcs(const std::string& key, const KvcsState& state,
     auto& k = *kvcs_;
     if (m) {
         if (auto* dfs = m->GetFirstReplica(&Replica::fn_is_dfs_replica)) {
-            k.Track(key, dfs->id(), m->TotalLength());
+            k.Track(key, dfs->id(), m->TotalLength(), state.pin_ms);
             return;
         }
     }
@@ -402,12 +411,13 @@ void MasterService::CompleteKvcs(const UUID& client,
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(desc), ReplicaStatus::COMPLETE);
         auto id = replicas.front().id();
+        auto until = KvcsManager::Expiry(w.state.pin_ms);
         std::vector<Replica::Descriptor> post;
         for (auto& r : m->GetAllReplicas())
             if (r.is_completed()) post.push_back(r.get_descriptor());
         post.push_back(replicas.front().get_descriptor());
         auto committed = PersistKvcs(
-            key, {},
+            key, {.pin_ms = until},
             Image(key,
                   SerializeMetadataForOpLogFromReplicaDescriptors(*m, post)),
             [this, source_id = source->id()](const OpLogEntry& durable) {
@@ -427,7 +437,7 @@ void MasterService::CompleteKvcs(const UUID& client,
         lock.unlock();
         m->AddReplicas(std::move(replicas));
         SyncCacheTotalAccounting(*m);
-        k.Track(key, id, m->TotalLength());
+        k.Track(key, id, m->TotalLength(), until);
         PublishKvStored(key, *m, m->tenant_id);
         return;
     }
@@ -685,7 +695,7 @@ void MasterService::RefreshKvcsDfsUsage() {
             auto now = std::chrono::system_clock::now();
             if (!m.group_id.empty() || !m.IsLeaseExpired(now) ||
                 m.IsHardPinned() || (!fallback && IsSoftPinActive(m, now)) ||
-                !k.CanEvict(key, id))
+                !k.CanEvict(key, id, fallback))
                 continue;
             auto bytes = m.TotalLength();
             if (RemoveKvcs(key, m, id, true)) {

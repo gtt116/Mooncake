@@ -56,7 +56,8 @@ std::vector<std::pair<std::string, uint64_t>> KvcsManager::Refresh() {
     for (const auto& key : lru_) cold.emplace_back(key, entries_.at(key).id);
     return cold;
 }
-void KvcsManager::Track(const std::string& key, uint64_t id, uint64_t size) {
+void KvcsManager::Track(const std::string& key, uint64_t id, uint64_t size,
+                        uint64_t until) {
     std::lock_guard lock(mutex_);
     auto it = entries_.find(key);
     if (it != entries_.end()) {
@@ -64,7 +65,8 @@ void KvcsManager::Track(const std::string& key, uint64_t id, uint64_t size) {
         lru_.erase(it->second.position);
         entries_.erase(it);
     }
-    entries_.emplace(key, Entry{id, size, lru_.insert(lru_.end(), key), {}});
+    entries_.emplace(key,
+                     Entry{id, size, until, lru_.insert(lru_.end(), key), {}});
 }
 bool KvcsManager::Hit(const std::string& key, uint64_t id) {
     std::lock_guard lock(mutex_);
@@ -81,11 +83,13 @@ bool KvcsManager::Hit(const std::string& key, uint64_t id) {
     hits.clear();
     return true;
 }
-bool KvcsManager::CanEvict(const std::string& key, uint64_t id) const {
+bool KvcsManager::CanEvict(const std::string& key, uint64_t id,
+                           bool fallback) const {
     std::lock_guard lock(mutex_);
     auto it = entries_.find(key);
     return it != entries_.end() && it->second.id == id &&
-           !work_.contains(key) && !front_.contains(key);
+           !work_.contains(key) && !front_.contains(key) &&
+           (fallback || it->second.pin_until <= Now());
 }
 bool KvcsManager::Room(uint64_t size) const {
     return work_.size() - pending_deletes_ < kQueueLimit &&
