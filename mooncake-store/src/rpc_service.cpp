@@ -1434,6 +1434,11 @@ tl::expected<void, ErrorCode> WrappedMasterService::EvictDiskReplica(
         });
 }
 
+tl::expected<KvcsReply, ErrorCode> WrappedMasterService::ExchangeKvcsTasks(
+    const UUID& client_id, const KvcsExchange& request) {
+    return master_service_.ExchangeKvcsTasks(client_id, request);
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::EvictDiskReplicaIfCurrent(
     const UUID& client_id, const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type, ReplicaID expected_replica_id) {
@@ -2123,6 +2128,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::MoveStart, &WrappedMasterService::MoveEnd,
         &WrappedMasterService::MoveRevoke,
         &WrappedMasterService::EvictDiskReplica,
+        &WrappedMasterService::ExchangeKvcsTasks,
         &WrappedMasterService::EvictDiskReplicaIfCurrent,
         &WrappedMasterService::BatchEvictDiskReplica,
         &WrappedMasterService::PollRemoveAll,

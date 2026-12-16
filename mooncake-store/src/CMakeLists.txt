@@ -38,6 +38,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     master_service.cpp
+    master_kvcs.cpp
+    storage/kvcs_manager.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
@@ -108,6 +110,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/mmap_arena_config.cpp
     common/mmap_buffer.cpp
     client_service.cpp
+    storage/kvcs_worker.cpp
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp

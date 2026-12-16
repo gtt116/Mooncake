@@ -5,7 +5,7 @@
 #include <limits>
 #include <mutex>
 
-#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
+#include "storage/kvcs_manager.h"
 
 namespace mooncake::test {
 
@@ -56,6 +56,7 @@ void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     double high_watermark, double low_watermark) {
     service_.enable_dfs_ = true;
     service_.use_kvcs_ = true;
+    service_.kvcs_ = std::make_unique<KvcsManager>(service_.view_version_);
     service_.dfs_kvcs_capacity_provider_ = std::move(provider);
     service_.dfs_kvcs_eviction_enabled_ = eviction_enabled;
     service_.dfs_kvcs_eviction_high_watermark_ = high_watermark;

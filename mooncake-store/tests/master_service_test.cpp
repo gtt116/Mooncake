@@ -264,6 +264,59 @@ TEST_F(MasterServiceTest, KvcsStandbyRestoreAcceptsObjectStorageDfsReplica) {
     EXPECT_EQ(restored.object_size, kObjectSize);
 }
 
+TEST_F(MasterServiceTest, KvcsRecoversDeleteWithoutLiveReplica) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    StandbyObjectMetadata meta;
+    meta.kvcs = KvcsState{KvcsAction::Delete, 41, 0, 64};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {{"default", "removed", meta}}, 0, {}));
+    KvcsExchange req;
+    req.credit = 64;
+    auto worker = generate_uuid();
+    auto reply = service.ExchangeKvcsTasks(worker, req);
+    ASSERT_TRUE(reply);
+    ASSERT_EQ(reply->tasks.size(), 1u);
+    auto task = reply->tasks.front();
+    EXPECT_EQ(task.action, KvcsAction::Delete);
+    EXPECT_EQ(task.key, "removed");
+    EXPECT_FALSE(service.GetReplicaList("removed", TenantId::Default()));
+}
+
+TEST_F(MasterServiceTest, KvcsLateFinalizeCannotTouchRecreatedKey) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    const auto client = generate_uuid();
+    const auto tenant = TenantId::Default();
+    ReplicateConfig cfg;
+    cfg.replica_num = 0;
+    cfg.dfs_replica_num = 1;
+    cfg.dfs_soft_pin_ttl_ms = 0;
+    auto start = service.PutStart(client, "reuse", tenant, 64, cfg);
+    ASSERT_TRUE(start);
+    KvcsExchange req;
+    req.finalize.push_back({"reuse", *start->front().kvcs_fence, std::nullopt,
+                            ErrorCode::TRANSFER_FAIL});
+    ASSERT_EQ(service.ExchangeKvcsTasks(client, req)->results.at(0),
+              ErrorCode::TRANSFER_FAIL);
+    auto next = service.PutStart(client, "reuse", tenant, 64, cfg);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(service.ExchangeKvcsTasks(client, req)->results.at(0),
+              ErrorCode::INVALID_WRITE);
+    req.finalize.front().result = ErrorCode::OK;
+    EXPECT_EQ(service.ExchangeKvcsTasks(client, req)->results.at(0),
+              ErrorCode::INVALID_WRITE);
+    req.finalize.front().fence = *next->front().kvcs_fence;
+    ASSERT_EQ(service.ExchangeKvcsTasks(client, req)->results.at(0),
+              ErrorCode::OK);
+    req = {};
+    req.credit = 256;
+    EXPECT_TRUE(service.ExchangeKvcsTasks(client, req)->tasks.empty());
+    auto actual = service.GetReplicaList("reuse", tenant);
+    ASSERT_TRUE(actual);
+    EXPECT_EQ(actual->replicas.at(0).id, next->front().id);
+}
+
 TEST_F(MasterServiceTest, KvcsMissEvictsOnlyTheObservedDfsReplica) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");

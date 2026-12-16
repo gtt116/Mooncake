@@ -772,6 +772,9 @@ class MasterClient {
      * @return true if evicted, false if the current record is a different
      * replica (left untouched)
      */
+    [[nodiscard]] tl::expected<KvcsReply, ErrorCode> ExchangeKvcsTasks(
+        const KvcsExchange& request);
+
     [[nodiscard]] tl::expected<bool, ErrorCode> EvictDiskReplicaIfCurrent(
         const std::string& key, const std::string& tenant_id,
         ReplicaType replica_type, ReplicaID expected_replica_id);

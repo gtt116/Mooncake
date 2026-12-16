@@ -355,6 +355,11 @@ struct RpcNameTraits<&WrappedMasterService::EvictDiskReplica> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::ExchangeKvcsTasks> {
+    static constexpr const char* value = "ExchangeKvcsTasks";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::EvictDiskReplicaIfCurrent> {
     static constexpr const char* value = "EvictDiskReplicaIfCurrent";
 };
@@ -1558,6 +1563,12 @@ tl::expected<void, ErrorCode> MasterClient::EvictDiskReplica(
         client_id_, key, tenant_id, replica_type);
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<KvcsReply, ErrorCode> MasterClient::ExchangeKvcsTasks(
+    const KvcsExchange& request) {
+    return invoke_rpc<&WrappedMasterService::ExchangeKvcsTasks, KvcsReply>(
+        client_id_, request);
 }
 
 tl::expected<bool, ErrorCode> MasterClient::EvictDiskReplicaIfCurrent(

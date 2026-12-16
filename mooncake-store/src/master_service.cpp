@@ -50,7 +50,7 @@
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/immutable_bucket_allocator.h"
-#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
+#include "storage/kvcs_manager.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 #include "random.h"
 #include "kv_event/kv_event_config.h"
@@ -645,7 +645,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
 #endif
 
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
-    offload_on_evict_ = enable_offload_ && config.offload_on_evict;
+    offload_on_evict_ = enable_offload_ && config.offload_on_evict &&
+                        !DistributedStorageConfig::FromEnvironment().UsesKvcs();
     if (offload_on_evict_) {
         LOG(INFO) << "Offload-on-evict mode enabled: DRAM offload to "
                      "LOCAL_DISK will occur at eviction time instead of "
@@ -750,7 +751,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // normally instead of encountering joinable thread destructors.
     client_offboarding_worker_.Start();
     VLOG(1) << "action=start_client_offboarding_worker";
-    if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
+    if (kvcs_) kvcs_capacity_refresh_worker_.Start();
 
     eviction_running_ = true;
     eviction_thread_ = std::thread(&MasterService::EvictionThreadFunc, this);
@@ -874,6 +875,7 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         auto target = LoadKvcsMountpointIndex();
         if (!target)
             throw std::invalid_argument("Invalid KVCS mountpoint index");
+        kvcs_ = std::make_unique<KvcsManager>(view_version_);
         auto provider = CreateKvcsCapacityProvider(*target);
         if (!provider) {
             if (provider.error() == ErrorCode::NOT_SUPPORTED) {
@@ -3302,6 +3304,11 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
             ++ctx.already_existing_count;
             continue;
         }
+        if (kvcs_ && entry.metadata.kvcs && !entry.metadata.HasReplicas()) {
+            RestoreKvcs(user_key, *entry.metadata.kvcs, nullptr);
+            ++ctx.already_existing_count;
+            continue;
+        }
         bool valid = true;
         // (segment, address, size, descriptor index) for this object's
         // live memory replicas. They join ctx.pending_ranges only after the
@@ -3603,6 +3610,9 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
+        if (kvcs_)
+            RestoreKvcs(object.user_key,
+                        standby_meta.kvcs.value_or(KvcsState{}), &metadata);
         installed.emplace_back(object.tenant_id,
                                route::ObjectRef{object.user_key, generation});
     }
@@ -3979,6 +3989,10 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
             const auto& standby_meta = entry.metadata;
+            if (kvcs_ && standby_meta.kvcs && !standby_meta.HasReplicas()) {
+                RestoreKvcs(user_key, *standby_meta.kvcs, nullptr);
+                continue;
+            }
             std::vector<Replica> replicas;
             replicas.reserve(standby_meta.replicas.size());
             bool dropped_stale_replica = false;
@@ -4127,6 +4141,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                 }
             }
             if (replicas.empty() && dropped_stale_replica) {
+                if (kvcs_ && standby_meta.kvcs)
+                    RestoreKvcs(user_key, *standby_meta.kvcs, nullptr);
                 LOG(WARNING)
                     << "RestoreFromStandbySnapshot: skipping object with no "
                     << "surviving replicas, tenant=" << tenant_id.value()
@@ -4638,8 +4654,12 @@ bool MasterService::IsAwaitingRemount(const Replica& replica) const {
 
 bool MasterService::TryGetReadableReplicaDescriptor(
     const Replica& replica, Replica::Descriptor& descriptor) const {
-    return IsReplicaReadable(replica) &&
-           replica.getDescriptorIfAvailable(descriptor);
+    if (!IsReplicaReadable(replica) ||
+        !replica.getDescriptorIfAvailable(descriptor))
+        return false;
+    if (kvcs_ && replica.is_dfs_replica())
+        descriptor.kvcs_fence = kvcs_->Fence(replica.id());
+    return true;
 }
 
 std::vector<Replica::Descriptor> MasterService::GetReadableReplicaDescriptors(
@@ -5232,7 +5252,7 @@ auto MasterService::PrepareWriteStart(
                    << ", error=dfs_replica_num_must_be_0_or_1";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.dfs_replica_num > 0 && !tenant_id.IsDefault()) {
+    if ((kvcs_ || config.dfs_replica_num > 0) && !tenant_id.IsDefault()) {
         LOG(ERROR) << "key=" << key << ", tenant_id=" << tenant_id
                    << ", error=dfs_currently_requires_default_tenant";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -5391,6 +5411,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
     }
 
+    uint64_t sequence = 0;
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
@@ -5412,6 +5433,16 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
+            if (kvcs_) {
+                if (metadata.TotalLength() != slice_length)
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                const bool has_k = metadata.HasReplica([](const Replica& r) {
+                    return r.is_dfs_replica() && r.is_completed();
+                });
+                if ((config.dfs_replica_num && !has_k) ||
+                    accessor.InProcessing())
+                    return tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+            }
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
@@ -5442,15 +5473,28 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             accessor.Erase();
         }
 
-        return AllocateAndInsertMetadata(
+        auto allocated = AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
             plan->soft_pin_request, std::nullopt, dfs_allocation_failed);
+        if (allocated && kvcs_) {
+            auto started = BeginKvcs(key, config, *allocated);
+            if (!started) {
+                accessor.Erase();
+                return tl::unexpected(started.error());
+            }
+            sequence = *started;
+        }
+        return allocated;
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
     // exhaustion is different: see AdmitWithDfsRecovery.
     auto result = AdmitWithDfsRecovery(config, admit);
+    if (result && sequence) {
+        auto waited = WaitKvcs(sequence);
+        if (!waited) return tl::unexpected(waited.error());
+    }
     if (result && weight_group_operation_lock) {
         weight_manager_.RecordImportWrite(object_id.tenant_id, plan->group_id);
     }
@@ -5458,8 +5502,20 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 }
 
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                           const TenantId& tenant_id, ReplicaType replica_type)
+                           const TenantId& tenant_id, ReplicaType replica_type,
+                           const KvcsFence* fence)
     -> tl::expected<void, ErrorCode> {
+    uint64_t sequence = 0;
+    auto result = CommitPutEnd(client_id, object_meta, tenant_id, replica_type,
+                               fence, sequence);
+    if (result && sequence) return WaitKvcs(sequence);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterService::CommitPutEnd(
+    const UUID& client_id, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type, const KvcsFence* fence,
+    uint64_t& sequence) {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -5476,6 +5532,24 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
+    if (kvcs_) {
+        std::lock_guard lock(kvcs_->mutex_);
+        auto it = kvcs_->front_.find(key);
+        if (it != kvcs_->front_.end()) {
+            auto& f = it->second;
+            if ((!fence && f.fenced) || (fence && *fence != f.fence) ||
+                !metadata.GetReplicaByID(f.fence.id) ||
+                (f.sync && (!kvcs_->Current(f.fence) ||
+                            (replica_type != ReplicaType::ALL &&
+                             replica_type != ReplicaType::DFS))))
+                return tl::unexpected(ErrorCode::INVALID_WRITE);
+        } else if (fence || accessor.InProcessing()) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+        if (object_meta.object_checksum && metadata.GetPart(0).checksum() &&
+            metadata.GetPart(0).checksum() != object_meta.object_checksum)
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
@@ -5496,9 +5570,10 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     };
 
     // A successful End removes the processing marker. Treat a retry as a
-    // no-op only when every replica targeted by that End is already COMPLETE.
-    // In particular, a promotion-owned PROCESSING replica keeps this check
-    // from accepting a MEMORY/ALL End and is never modified here.
+    // no-op only when every replica targeted by that End is already
+    // COMPLETE. In particular, a promotion-owned PROCESSING replica keeps
+    // this check from accepting a MEMORY/ALL End and is never modified
+    // here.
     if (!accessor.InProcessing()) {
         bool has_target_replica = false;
         bool all_target_replicas_complete = true;
@@ -5520,7 +5595,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     }
 
     // Do not take the group lock while holding the object shard. The guard
-    // arbitrates timeout admission without holding a lock across durability.
+    // arbitrates timeout admission without holding a lock across
+    // durability.
     auto import_write = weight_manager_.TrackImportWrite(object_id.tenant_id,
                                                          metadata.group_id);
     if (!import_write) {
@@ -5553,6 +5629,16 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         });
+    std::vector<ReplicaID> committing;
+    if (kvcs_) {
+        for (const auto& r : metadata.GetAllReplicas()) {
+            if (!r.is_processing()) continue;
+            if (!is_target_replica(r))
+                return tl::unexpected(ErrorCode::INVALID_WRITE);
+            committing.push_back(r.id());
+        }
+        if (committing.empty()) return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     bool completed_pending_replica = false;
     metadata.VisitReplicas(
         [&is_target_replica](const Replica& replica) {
@@ -5571,13 +5657,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
         });
 
-    if (!had_completed_replica && completed_pending_replica &&
-        metadata.HasReplica(&Replica::fn_is_completed)) {
-        const auto soft_pin_result =
-            metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
-        ApplySoftPinEvaluation(metadata, soft_pin_result);
-    }
-
+    const auto old_checksum = metadata.GetPart(0).checksum();
     if (object_meta.object_checksum.has_value() ||
         replica_type == ReplicaType::ALL ||
         replica_type == ReplicaType::MEMORY ||
@@ -5585,7 +5665,25 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS && enable_offload_ &&
+    if (kvcs_) {
+        auto persisted = CommitKvcs(key, metadata);
+        if (!persisted) {
+            for (auto id : committing)
+                metadata.GetReplicaByID(id)->mark_processing();
+            metadata.MutablePart(0).SetChecksum(old_checksum);
+            return tl::unexpected(persisted.error());
+        }
+        sequence = *persisted;
+    }
+
+    if (!had_completed_replica && completed_pending_replica &&
+        metadata.HasReplica(&Replica::fn_is_completed)) {
+        const auto soft_pin_result =
+            metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
+        ApplySoftPinEvaluation(metadata, soft_pin_result);
+    }
+
+    if (!kvcs_ && replica_type != ReplicaType::DFS && enable_offload_ &&
         !offload_on_evict_ && !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
@@ -5624,7 +5722,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
     PublishKvStored(key, metadata, object_id.tenant_id);
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (!kvcs_ && enable_oplog_ && ordered_oplog_writer_) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
@@ -5783,6 +5881,12 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
+    if (kvcs_) {
+        std::lock_guard lock(kvcs_->mutex_);
+        auto it = kvcs_->front_.find(key);
+        if (it != kvcs_->front_.end() && it->second.fenced)
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     auto& metadata = accessor.Get();
     const auto previous_kv_media = KvMediaSnapshot(metadata);
     if (client_id != metadata.client_id) {
@@ -5937,8 +6041,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    if (use_kvcs_)
-        return PutStart(client_id, key, tenant_id, slice_length, config);
+    if (kvcs_) return PutStart(client_id, key, tenant_id, slice_length, config);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "upsert_start");
@@ -6464,6 +6567,12 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         LOG(INFO) << "key=" << key << ", replica_id=" << *expected_replica_id
                   << ", info=eviction_precondition_miss";
         return false;
+    }
+    if (kvcs_ && replica_type == ReplicaType::DFS && expected_replica_id) {
+        auto removed = RemoveKvcs(key, metadata, *expected_replica_id, false);
+        if (!removed) return tl::unexpected(removed.error());
+        if (!enable_oplog_ && !metadata.CountReplicas()) accessor.Erase();
+        return true;
     }
 
     if (enable_oplog_ && ordered_oplog_writer_) {
@@ -7399,6 +7508,12 @@ auto MasterService::RemoveObject(const std::string& key,
         return removable;
     }
 
+    if (kvcs_) {
+        auto saved = RemoveKvcs(key, metadata, std::nullopt, true);
+        if (!saved) return tl::unexpected(saved.error());
+        if (!enable_oplog_) accessor.Erase();
+        return {};
+    }
     if (enable_ha_ && enable_oplog_) {
         return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
     }
@@ -7507,7 +7622,13 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
         const int64_t freed =
             metadata.TotalLength() *
             metadata.CountReplicas(&Replica::fn_is_memory_replica);
-        if (enable_ha_ && enable_oplog_) {
+        if (kvcs_) {
+            if (!RemoveKvcs(candidate.key, metadata, std::nullopt, true)) {
+                result.skipped_object = true;
+                continue;
+            }
+            if (!enable_oplog_) accessor.Erase();
+        } else if (enable_ha_ && enable_oplog_) {
             if (!MarkRemovedAndPersist(tenant_id, candidate.key, metadata)) {
                 result.skipped_object = true;
                 continue;
@@ -7710,6 +7831,16 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
             continue;
         }
 
+        if (kvcs_) {
+            auto saved = RemoveKvcs(key, metadata, std::nullopt, true);
+            if (!saved)
+                results[original_idx] = tl::unexpected(saved.error());
+            else {
+                if (!enable_oplog_) accessor.Erase();
+                results[original_idx] = {};
+            }
+            continue;
+        }
         if (enable_ha_ && enable_oplog_) {
             results[original_idx] =
                 MarkRemovedAndPersist(normalized_tenant, key, metadata);
@@ -7962,25 +8093,6 @@ void MasterService::RunDfsEviction() {
         return;
     }
     RunShardDfsEviction();
-}
-
-void MasterService::RefreshKvcsDfsUsage() {
-    if (!dfs_kvcs_capacity_provider_) return;
-
-    auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
-    if (capacity) {
-        {
-            std::lock_guard lock(dfs_kvcs_usage_mutex_);
-            dfs_kvcs_usage_ = *capacity;
-        }
-        RunKvcsDfsEviction(*capacity);
-    } else {
-        // Do not let a stale success drive a later watermark decision.
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        dfs_kvcs_usage_ = {};
-        VLOG(1) << "KVCS DFS capacity is unknown: "
-                << toString(capacity.error());
-    }
 }
 
 void MasterService::InitKvcsDfsEviction() {
@@ -9713,15 +9825,13 @@ void MasterService::EvictionThreadFunc() {
         }
 #endif
 
-        if ((dfs_allocator_ && dfs_allocator_->IsEvictionEnabled()) ||
-            dfs_kvcs_capacity_provider_) {
+        if ((dfs_allocator_ && dfs_allocator_->IsEvictionEnabled()) || kvcs_) {
             const auto steady_now = std::chrono::steady_clock::now();
             if (steady_now >= next_dfs_eviction_time) {
                 const auto interval =
-                    dfs_kvcs_capacity_provider_
-                        ? dfs_kvcs_capacity_check_interval_
-                        : dfs_allocator_->GetEvictionCheckInterval();
-                if (dfs_kvcs_capacity_provider_) {
+                    kvcs_ ? dfs_kvcs_capacity_check_interval_
+                          : dfs_allocator_->GetEvictionCheckInterval();
+                if (kvcs_) {
                     kvcs_capacity_refresh_worker_.Schedule();
                 } else {
                     RunDfsEviction();
@@ -11761,6 +11871,7 @@ std::string MasterService::SerializeMetadataForOpLog(
     std::vector<Replica::Descriptor> replicas;
     replicas.reserve(all_replicas.size());
     for (const auto& replica : all_replicas) {
+        if (kvcs_ && !replica.is_completed()) continue;
         replicas.push_back(replica.get_descriptor());
     }
     return SerializeMetadataForOpLogFromReplicaDescriptors(metadata, replicas);

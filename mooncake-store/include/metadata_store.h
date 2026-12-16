@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "replica.h"
-#include "storage/kvcs_protocol.h"
 #include "types.h"
 #include "weight_metadata_store.h"
 

@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 #include <regex>
 #include <unordered_set>
@@ -100,6 +101,24 @@ struct SessionReplicateConfig {
     std::optional<std::vector<std::string>> group_ids;
     struct_pack::compatible<std::vector<std::string>, 1> session_ids;
 };
+
+TEST(KvcsRpcTest, PutStartPreservesDfsSoftPin) {
+    ReplicateConfig config;
+    config.dfs_soft_pin_ttl_ms = 12000;
+    auto check = [&](auto key, auto size) {
+        // Match release RPCs even when the test is built with debug type info.
+        constexpr auto mode = struct_pack::DISABLE_TYPE_INFO;
+        auto bytes = struct_pack::serialize<mode>(UUID{}, key, size, config,
+                                                  std::string("default"));
+        auto args =
+            struct_pack::deserialize<mode, UUID, decltype(key), decltype(size),
+                                     ReplicateConfig, std::string>(bytes);
+        ASSERT_TRUE(args);
+        EXPECT_EQ(std::get<3>(*args).dfs_soft_pin_ttl_ms, 12000u);
+    };
+    check(std::string("key"), uint64_t{64});
+    check(std::vector<std::string>{"key"}, std::vector<uint64_t>{64});
+}
 
 TEST(HcaAffinityTest, RequestHintIsWireCompatibleAndSurvivesBatchSplitting) {
     LegacyReplicateConfig legacy;

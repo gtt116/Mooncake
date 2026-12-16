@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "master_service.h"
+#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 
 namespace mooncake::test {
 

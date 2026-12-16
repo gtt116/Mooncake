@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "storage/kvcs_worker.h"
 
 #include <boost/algorithm/string.hpp>
 #include <glog/logging.h>
@@ -10,6 +11,7 @@
 
 #include <csignal>
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cerrno>
@@ -282,6 +284,7 @@ struct ReplicaTransferSummary {
     size_t failed_memory_transfers = 0;
     size_t failed_nof_transfers = 0;
     size_t failed_dfs_transfers = 0;
+    bool may_have_written = false;
     ErrorCode first_error = ErrorCode::OK;
 
     void RecordAllocatedReplica(const Replica::Descriptor& replica) {
@@ -376,12 +379,14 @@ struct FinalizeDecision {
 };
 
 FinalizeDecision DetermineFinalizeDecision(
-    const ReplicateConfig& config, const ReplicaTransferSummary& summary) {
+    const ReplicateConfig& config, const ReplicaTransferSummary& summary,
+    bool require_all_transfers = false) {
     const auto write_mode = DetermineReplicaWriteMode(config);
     const bool allocation_satisfied =
         HasExpectedReplicaAllocation(config, summary);
 
-    if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
+    if (require_all_transfers ||
+        write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
         const bool all_transfers_succeeded =
             AllAllocatedTransfersSucceeded(summary);
         if (allocation_satisfied && all_transfers_succeeded) {
@@ -492,6 +497,7 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    StopKvcsWorker();
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -581,12 +587,9 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        // KVCS is represented by one Mooncake DFS descriptor. The adapter
-        // independently handles target placement and provider replicas, so a
-        // Mooncake replica count greater than one must not create a policy the
-        // single target descriptor cannot satisfy.
+    if (kvcs_worker_) {
         client_cfg.dfs_replica_num = 1;
+        client_cfg.dfs_soft_pin_ttl_ms = 0;
     }
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
@@ -1622,7 +1625,9 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     }
 
     if (err != ErrorCode::OK) {
-        if (err == ErrorCode::OBJECT_NOT_FOUND) {
+        if (kvcs_worker_)
+            kvcs_worker_->Read(object_key, replica, err);
+        else if (err == ErrorCode::OBJECT_NOT_FOUND) {
             ReconcileMissingKvcsReplica(object_key, query_result, replica);
         }
         LOG(ERROR) << "transfer_read_failed key=" << object_key;
@@ -1653,6 +1658,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                      << object_key;
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
+    if (kvcs_worker_) kvcs_worker_->Read(object_key, replica, ErrorCode::OK);
     // Log cache hit statistics
     if (hot_cache_ && replica.is_memory_replica()) {
         VLOG(1) << "Get completed: key=" << object_key
@@ -1932,7 +1938,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                             toString(dfs_results[i].error()));
                     }
                     results[index] = tl::unexpected(dfs_results[i].error());
-                    if (dfs_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    if (!kvcs_worker_ &&
+                        dfs_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
                         ReconcileMissingKvcsReplica(request.key,
                                                     query_results[index],
                                                     dfs_read_replicas[i]);
@@ -2039,6 +2046,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     } else {
         VLOG(1) << "BatchGet completed for " << object_keys.size() << " keys";
     }
+    if (kvcs_worker_) {
+        for (size_t j = 0; j < dfs_read_indices.size(); ++j) {
+            auto i = dfs_read_indices[j];
+            kvcs_worker_->Read(object_keys[i], dfs_read_replicas[j],
+                               results[i] ? ErrorCode::OK : results[i].error());
+        }
+    }
     return results;
 }
 
@@ -2106,8 +2120,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     if (!start_result) {
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
-            if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
-                object_checksum) {
+            if (kvcs_worker_ && object_checksum) {
                 auto existing = master_client_.GetReplicaList(key);
                 if (!existing) return tl::unexpected(existing.error());
                 if (existing->object_checksum &&
@@ -2179,7 +2192,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
             dfs_descriptors.push_back(replica.get_dfs_descriptor());
         }
         for (auto dfs_result :
-             WriteDfsReplicas(dfs_keys, dfs_slices, dfs_descriptors)) {
+             WriteDfsReplicas(dfs_keys, dfs_slices, dfs_descriptors,
+                              std::array{&transfer_summary.may_have_written})) {
             if (dfs_result == ErrorCode::OK) {
                 transfer_summary.RecordSuccess(ReplicaType::DFS);
             } else {
@@ -2205,8 +2219,26 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         metrics_->transfer_metric.put_latency_us.observe(us_put);
     }
 
-    const auto finalize_decision =
-        DetermineFinalizeDecision(client_cfg, transfer_summary);
+    // KVCS finalizes the entire allocation in one fenced operation.
+    const auto finalize_decision = DetermineFinalizeDecision(
+        client_cfg, transfer_summary,
+        /*require_all_transfers=*/kvcs_worker_ != nullptr);
+
+    if (kvcs_worker_) {
+        if (start_result->empty() || !start_result->front().kvcs_fence)
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        KvcsExchange request;
+        request.finalize.push_back({key, *start_result->front().kvcs_fence,
+                                    object_checksum, finalize_decision.error,
+                                    transfer_summary.may_have_written});
+        auto response = master_client_.ExchangeKvcsTasks(request);
+        if (!response) return tl::unexpected(response.error());
+        if (response->results.size() != 1)
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        if (response->results[0] != ErrorCode::OK)
+            return tl::unexpected(response->results[0]);
+        return {};
+    }
 
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.PutEnd(
@@ -2296,8 +2328,7 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
-        return Put(key, slices, config);
+    if (kvcs_worker_) return Put(key, slices, config);
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2816,8 +2847,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
     for (size_t i : already_exists) {
         auto& op = ops[active_indices[i]];
         if (!op.IsResolved() && op.replicas.empty()) {
-            if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
-                op.object_checksum) {
+            if (kvcs_worker_ && op.object_checksum) {
                 auto existing = master_client_.GetReplicaList(op.key);
                 if (!existing ||
                     (existing->object_checksum &&
@@ -3093,7 +3123,8 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
 std::vector<ErrorCode> Client::WriteDfsReplicas(
     const std::vector<std::string>& keys,
     const std::vector<const std::vector<Slice>*>& slice_lists,
-    const std::vector<DistributedFSDescriptor>& descriptors) {
+    const std::vector<DistributedFSDescriptor>& descriptors,
+    std::span<bool* const> may_have_written) {
     if (keys.size() != slice_lists.size() ||
         keys.size() != descriptors.size()) {
         return std::vector<ErrorCode>(keys.size(), ErrorCode::INVALID_PARAMS);
@@ -3185,7 +3216,8 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
         }
 
         requests.push_back(
-            DfsWriteRequest{keys[i], descriptors[i], std::move(host_slices)});
+            {keys[i], descriptors[i], std::move(host_slices),
+             i < may_have_written.size() ? may_have_written[i] : nullptr});
         request_indices.push_back(i);
         request_bytes.push_back(key_bytes);
     }
@@ -3246,6 +3278,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     std::vector<const std::vector<Slice>*> slice_lists;
     std::vector<DistributedFSDescriptor> descriptors;
     std::vector<size_t> op_indices;
+    std::vector<bool*> may_have_written;
     auto* dfs_metric = GetDfsMetricPtr();
     int64_t skipped_writes = 0;
 
@@ -3282,13 +3315,16 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
         keys.push_back(op.key);
         slice_lists.push_back(&op.slices);
         descriptors.push_back(dfs_it->get_dfs_descriptor());
+        if (kvcs_worker_)
+            may_have_written.push_back(&op.transfer_summary.may_have_written);
         op_indices.push_back(i);
     }
     if (dfs_metric && skipped_writes > 0) {
         dfs_metric->RecordSkippedWrites(skipped_writes);
     }
 
-    auto results = WriteDfsReplicas(keys, slice_lists, descriptors);
+    auto results =
+        WriteDfsReplicas(keys, slice_lists, descriptors, may_have_written);
     for (size_t i = 0; i < results.size(); ++i) {
         auto& op = ops[op_indices[i]];
         if (results[i] == ErrorCode::OK) {
@@ -3302,6 +3338,43 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
 }
 
 void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
+    if (kvcs_worker_) {
+        KvcsExchange request;
+        std::vector<PutOperation*> pending;
+        for (auto& op : ops) {
+            if (op.IsSuccessful() || (op.IsResolved() && op.replicas.empty()))
+                continue;
+            if (op.replicas.empty() || !op.replicas.front().kvcs_fence) {
+                op.SetTerminalError(ErrorCode::INVALID_WRITE,
+                                    PutOperationState::MASTER_FAILED);
+                continue;
+            }
+            auto result = op.IsResolved()
+                              ? op.result.error()
+                              : DetermineFinalizeDecision(
+                                    op.ToReplicateConfig(), op.transfer_summary,
+                                    /*require_all_transfers=*/true)
+                                    .error;
+            request.finalize.push_back({op.key, *op.replicas.front().kvcs_fence,
+                                        op.object_checksum, result,
+                                        op.transfer_summary.may_have_written});
+            pending.push_back(&op);
+        }
+        if (pending.empty()) return;
+        auto response = master_client_.ExchangeKvcsTasks(request);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto result = !response ? response.error()
+                          : response->results.size() != pending.size()
+                              ? ErrorCode::INTERNAL_ERROR
+                              : response->results[i];
+            if (result == ErrorCode::OK)
+                pending[i]->SetSuccess();
+            else
+                pending[i]->SetTerminalError(result,
+                                             PutOperationState::MASTER_FAILED);
+        }
+        return;
+    }
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
         std::vector<size_t> indices;
@@ -3751,7 +3824,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (kvcs_worker_)
         return BatchPut(keys, batched_slices, config, stager, group_by_target);
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
@@ -3815,6 +3888,7 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
         batched_slices[i] = {Slice{nullptr, object_sizes[i]}};
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
+    if (kvcs_worker_ && client_cfg.dfs_replica_num) return results;
     StartBatchPut(ops, client_cfg);
 
     for (size_t i = 0; i < ops.size(); ++i) {
@@ -3822,6 +3896,10 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
             results[i] = tl::unexpected(ops[i].result.error());
             continue;
         }
+        if (kvcs_worker_ && !ops[i].replicas.empty() &&
+            ops[i].replicas.front().kvcs_fence)
+            kvcs_worker_->RememberSession(keys[i],
+                                          *ops[i].replicas.front().kvcs_fence);
         results[i] = std::move(ops[i].replicas);
     }
     return results;
@@ -3829,22 +3907,21 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutEnd(
     const std::vector<ObjectMeta>& object_metas, ReplicaType replica_type) {
+    if (kvcs_worker_) {
+        std::vector<std::string> keys;
+        for (auto& m : object_metas) keys.push_back(m.key);
+        return kvcs_worker_->FinishSessions(keys, false);
+    }
     return master_client_.BatchPutEnd(object_metas, replica_type);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
     const std::vector<std::string>& keys, ReplicaType replica_type) {
+    if (kvcs_worker_) return kvcs_worker_->FinishSessions(keys, true);
     return master_client_.BatchPutRevoke(keys, replica_type);
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        auto results = BatchRemove({key}, force);
-        if (results.size() != 1)
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        return std::move(results.front());
-    }
-
     if (hot_cache_) {
         hot_cache_->BumpKeyGeneration(key);
     }
@@ -3863,10 +3940,6 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // KVCS has no provider-side key listing or conditional bulk delete yet.
-    // Removing only Master metadata would skip provider cleanup.
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
     }
@@ -3886,8 +3959,6 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
     }
@@ -3911,28 +3982,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     const size_t result_count = std::min(keys.size(), results.size());
     std::vector<std::string> removed_keys;
-    std::vector<size_t> removed_indices;
     removed_keys.reserve(result_count);
-    removed_indices.reserve(result_count);
     for (size_t i = 0; i < result_count; ++i) {
         if (results[i]) {
             removed_keys.emplace_back(keys[i]);
-            removed_indices.push_back(i);
-        }
-    }
-
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
-        !removed_keys.empty()) {
-        const auto deleted =
-            dfs_storage_backend_->BatchDeleteObjects(removed_keys);
-        if (deleted.size() != removed_keys.size()) {
-            for (size_t index : removed_indices) {
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
-        } else {
-            for (size_t i = 0; i < deleted.size(); ++i) {
-                if (!deleted[i]) results[removed_indices[i]] = deleted[i];
-            }
         }
     }
 
@@ -4469,9 +4522,14 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
 }
 
+void Client::StopKvcsWorker() { kvcs_worker_.reset(); }
+
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
+    StopKvcsWorker();
     dfs_storage_backend_ = std::move(backend);
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        kvcs_worker_ = std::make_unique<KvcsWorker>(*this);
     EnsureStorageControlPlaneStarted();
 }
 
@@ -5429,6 +5487,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
     int64_t dfs_success_bytes = 0;
     for (size_t j = 0; j < dfs_results.size(); ++j) {
         const size_t index = dfs_indexes[j];
+        if (kvcs_worker_)
+            kvcs_worker_->Read(
+                keys[index], replicas[index],
+                dfs_results[j] ? ErrorCode::OK : dfs_results[j].error());
         if (!dfs_results[j]) {
             LOG(ERROR) << "DFS range read failed, action=range_read, key="
                        << keys[index] << ", error=" << dfs_results[j].error();

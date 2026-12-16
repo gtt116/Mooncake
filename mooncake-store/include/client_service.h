@@ -32,6 +32,7 @@
 namespace mooncake {
 
 class PutOperation;
+class KvcsWorker;
 class DistributedStorageBackend;
 
 std::optional<size_t> GetTransportRegistrationLimit(
@@ -763,6 +764,7 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    void StopKvcsWorker();
 
     /**
      * @brief Fetch tasks assigned to a client
@@ -1124,7 +1126,8 @@ class Client {
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
-        const std::vector<DistributedFSDescriptor>& descriptors);
+        const std::vector<DistributedFSDescriptor>& descriptors,
+        std::span<bool* const> may_have_written = {});
 
     ReplicateConfig AttachHostId(const ReplicateConfig& config) const;
     HcaAffinity MakeHcaAffinity() const;
@@ -1188,6 +1191,8 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    friend class KvcsWorker;
+    std::unique_ptr<KvcsWorker> kvcs_worker_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
