@@ -22,7 +22,6 @@ struct DistributedStorageConfig {
     double eviction_low_watermark = 0.7;
     std::chrono::seconds deferred_free_duration{30};
     std::chrono::seconds eviction_check_interval{5};
-    std::string object_storage_config_path;
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||

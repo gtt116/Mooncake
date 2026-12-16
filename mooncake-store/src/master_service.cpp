@@ -871,13 +871,9 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 
     if (dfs_config.UsesKvcs()) {
         use_kvcs_ = true;
-        auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
-        if (!target) {
-            LOG(ERROR) << "Failed to load KVCS target capacity source";
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
-        }
+        auto target = LoadKvcsMountpointIndex();
+        if (!target)
+            throw std::invalid_argument("Invalid KVCS mountpoint index");
         auto provider = CreateKvcsCapacityProvider(*target);
         if (!provider) {
             if (provider.error() == ErrorCode::NOT_SUPPORTED) {
@@ -888,11 +884,7 @@ void MasterService::InitDfsAllocatorFromEnvironment(
                           << dfs_config.FormatStr() << "}";
                 return;
             }
-            LOG(ERROR) << "Failed to create KVCS capacity provider: "
-                       << toString(provider.error());
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
+            throw std::runtime_error("Failed to create KVCS capacity provider");
         }
         dfs_kvcs_capacity_provider_ = std::move(*provider);
         dfs_kvcs_capacity_check_interval_ = dfs_config.eviction_check_interval;

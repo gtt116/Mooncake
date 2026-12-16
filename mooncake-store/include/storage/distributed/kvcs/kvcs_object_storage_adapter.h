@@ -15,7 +15,7 @@ inline constexpr char kKvcsLowLevelAdapterName[] = "kvcs-lowlevel";
 // The adapter owns key encoding and one explicit target; the driver owns I/O.
 class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
    public:
-    explicit KvcsObjectStorageAdapter(std::string efc_config_path = {});
+    KvcsObjectStorageAdapter() = default;
     explicit KvcsObjectStorageAdapter(std::unique_ptr<KvcsDriver> driver);
     ~KvcsObjectStorageAdapter() override;
 
@@ -45,7 +45,6 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
     tl::expected<ObjectKey, ErrorCode> EncodeKey(
         std::string_view logical_key) const;
 
-    std::string efc_config_path_;
     std::unique_ptr<KvcsDriver> driver_;
     bool initialized_ = false;
 };

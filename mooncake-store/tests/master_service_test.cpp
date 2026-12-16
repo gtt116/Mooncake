@@ -161,8 +161,7 @@ TEST_F(MasterServiceTest,
     auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
     peer.ConfigureKvcsCapacityForTesting(
         std::make_unique<KvcsCapacityProvider>(
-            1, "target-mp",
-            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+            1, std::make_unique<KvcsWatermarkDriver>(driver_state)),
         true, 0.9, 0.7);
 
     ReplicateConfig replicate;

@@ -195,9 +195,18 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         if (!client_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         std::vector<kvcs_mountpoint_stat_t> native(KVCS_MOUNTPOINT_MAX);
         int count = 0;
-        const int call = kvcs_ll_mp_stat(
-            client_, native.data(), static_cast<int>(native.size()), &count,
-            DeadlineNs(config_.operation_timeout_ms));
+        const auto deadline = DeadlineNs(config_.operation_timeout_ms);
+        auto stat = [&] {
+            return kvcs_ll_mp_stat(client_, native.data(),
+                                   static_cast<int>(native.size()), &count,
+                                   deadline);
+        };
+        int call = stat();
+        if (call == -KVCS_BUFFER_TOO_SMALL &&
+            count > static_cast<int>(native.size())) {
+            native.resize(count);
+            call = stat();
+        }
         if (call < 0) return tl::make_unexpected(CallError(call));
         if (count < 0 || static_cast<size_t>(count) > native.size())
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -395,8 +404,6 @@ class KvcsLowLevelDriver final : public KvcsDriver {
 tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
     uint32_t mountpoint_index) {
 #ifdef MOONCAKE_HAVE_KVCS_SDK
-    if (mountpoint_index == 0)
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
     return std::unique_ptr<KvcsDriver>(

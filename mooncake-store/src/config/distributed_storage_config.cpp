@@ -166,8 +166,6 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MOONCAKE_DFS_FS_ADAPTER, legacy_fs_adapter);
     config.allocator_type = Environ::ReadOr(Variables::MOONCAKE_DFS_ALLOCATOR,
                                             config.allocator_type);
-    config.object_storage_config_path = Environ::ReadOr(
-        Variables::MOONCAKE_KVCS_EFC_CONFIG, config.object_storage_config_path);
     config.enable_health_check =
         Environ::ReadOr(Variables::MOONCAKE_DISTRIBUTED_HEALTH_CHECK,
                         config.enable_health_check);
@@ -219,8 +217,7 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", eviction_low_watermark=" << eviction_low_watermark
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
-        << eviction_check_interval.count()
-        << ", object_storage_config_path=" << object_storage_config_path;
+        << eviction_check_interval.count();
     return oss.str();
 }
 

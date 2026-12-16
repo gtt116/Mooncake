@@ -5,22 +5,17 @@
 
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
-#include "storage/distributed/kvcs/kvcs_efc_target.h"
 
 namespace mooncake {
 
 KvcsCapacityProvider::KvcsCapacityProvider(uint32_t mountpoint_index,
-                                           std::string mountpoint_id,
                                            std::unique_ptr<KvcsDriver> driver)
-    : mountpoint_index_(mountpoint_index),
-      mountpoint_id_(std::move(mountpoint_id)),
-      driver_(std::move(driver)) {}
+    : mountpoint_index_(mountpoint_index), driver_(std::move(driver)) {}
 
 KvcsCapacityProvider::~KvcsCapacityProvider() = default;
 
 tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
-    if (!driver_ || mountpoint_index_ == 0 || mountpoint_id_.empty())
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto initialized = driver_->Init();
     if (!initialized) return tl::make_unexpected(initialized.error());
     auto stats = driver_->GetMountpointStats();
@@ -28,8 +23,7 @@ tl::expected<DfsUsageSnapshot, ErrorCode> KvcsCapacityProvider::GetCapacity() {
 
     const KvcsMountpointStat* match = nullptr;
     for (const auto& stat : *stats) {
-        if (stat.index != mountpoint_index_ || stat.id != mountpoint_id_)
-            continue;
+        if (stat.index != mountpoint_index_) continue;
         if (match) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         match = &stat;
     }
@@ -59,11 +53,10 @@ tl::expected<void, ErrorCode> KvcsCapacityProvider::DeleteObject(
 }
 
 tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
-CreateKvcsCapacityProvider(const KvcsEfcTarget& target) {
-    auto driver = CreateKvcsLowLevelDriver(target.mountpoint_index);
+CreateKvcsCapacityProvider(uint32_t index) {
+    auto driver = CreateKvcsLowLevelDriver(index);
     if (!driver) return tl::make_unexpected(driver.error());
-    return std::make_unique<KvcsCapacityProvider>(
-        target.mountpoint_index, target.mountpoint_id, std::move(*driver));
+    return std::make_unique<KvcsCapacityProvider>(index, std::move(*driver));
 }
 
 }  // namespace mooncake

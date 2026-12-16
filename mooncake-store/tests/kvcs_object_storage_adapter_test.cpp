@@ -98,7 +98,7 @@ class MemoryDriver final : public KvcsDriver {
 class ScopedEfcEnvironment {
    public:
     ScopedEfcEnvironment() {
-        for (const char* name : {"KVCS_MOUNTPOINTS_JSON"}) {
+        for (const char* name : {"MOONCAKE_KVCS_MOUNTPOINT_INDEX"}) {
             const char* value = std::getenv(name);
             saved_.emplace_back(
                 name, value ? std::optional<std::string>(value) : std::nullopt);
@@ -127,7 +127,7 @@ TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
         {.index = 1, .id = "other", .total_bytes = 200, .used_bytes = 50},
         {.index = 2, .id = "target-mp", .total_bytes = 100, .used_bytes = 25}};
     KvcsCapacityProvider provider(
-        2, "target-mp", std::make_unique<MemoryDriver>(std::move(stats)));
+        2, std::make_unique<MemoryDriver>(std::move(stats)));
     auto capacity = provider.GetCapacity();
     ASSERT_TRUE(capacity.has_value()) << capacity.error();
     EXPECT_TRUE(capacity->enabled);
@@ -138,13 +138,13 @@ TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
 TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
     auto get_capacity = [](std::vector<KvcsMountpointStat> stats) {
         KvcsCapacityProvider provider(
-            2, "target-mp", std::make_unique<MemoryDriver>(std::move(stats)));
+            2, std::make_unique<MemoryDriver>(std::move(stats)));
         return provider.GetCapacity();
     };
     EXPECT_FALSE(get_capacity({}).has_value());
     EXPECT_FALSE(
         get_capacity(
-            {{.index = 2, .id = "other", .total_bytes = 100, .used_bytes = 25}})
+            {{.index = 3, .id = "other", .total_bytes = 100, .used_bytes = 25}})
             .has_value());
     EXPECT_FALSE(get_capacity({{.index = 2,
                                 .id = "target-mp",
@@ -161,7 +161,7 @@ TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
 TEST(KvcsCapacityProviderTest, DeletesLogicalKeyWithSharedEncoding) {
     auto driver = std::make_unique<MemoryDriver>();
     auto* driver_ptr = driver.get();
-    KvcsCapacityProvider provider(1, "target-mp", std::move(driver));
+    KvcsCapacityProvider provider(1, std::move(driver));
     EXPECT_TRUE(provider.DeleteObject("key"));
     auto invalid = provider.DeleteObject(std::string(300, 'x'));
     ASSERT_FALSE(invalid);
@@ -268,24 +268,31 @@ TEST(KvcsObjectStorageAdapterTest, RejectsInvalidRequests) {
     EXPECT_EQ(result[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST(KvcsObjectStorageAdapterTest, DefaultEfcTargetRejectsMultipleMountpoints) {
+TEST(KvcsObjectStorageAdapterTest, SingleIndexDefaultsToZero) {
     ScopedEfcEnvironment environment;
-    auto target = LoadKvcsEfcTarget("");
-    ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_index, 1u);
-    EXPECT_EQ(target->mountpoint_id, "kvcachestore-default");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one","subpath":"/tenant"}]})",
-           1);
-    target = LoadKvcsEfcTarget("");
-    ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_id, "one");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one"},{"mountPointID":"two"}]})",
-           1);
-    auto multiple = LoadKvcsEfcTarget("");
-    ASSERT_FALSE(multiple);
-    EXPECT_EQ(multiple.error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_EQ(LoadKvcsMountpointIndex().value(), 0u);
+    for (auto value : {"0", "17", "4294967295"}) {
+        setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", value, 1);
+        EXPECT_EQ(LoadKvcsMountpointIndex().value(), std::stoul(value));
+    }
+    for (auto value : {"", "-1", "2,3", "4294967296", "no"}) {
+        setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", value, 1);
+        EXPECT_EQ(LoadKvcsMountpointIndex().error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST(KvcsCapacityProviderTest, UsesOnlyPoolTotal) {
+    std::vector<KvcsMountpointStat> stats{
+        {.index = 3, .id = "other", .total_bytes = 100, .used_bytes = 90},
+        {.index = 0, .id = "total", .total_bytes = 400, .used_bytes = 205}};
+    KvcsCapacityProvider provider(0, std::make_unique<MemoryDriver>(stats));
+    auto usage = provider.GetCapacity();
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->capacity_bytes, 400);
+    EXPECT_EQ(usage->used_bytes, 205);
+    stats.push_back({.index = 0, .id = "duplicate", .total_bytes = 500});
+    KvcsCapacityProvider duplicate(0, std::make_unique<MemoryDriver>(stats));
+    EXPECT_FALSE(duplicate.GetCapacity());
 }
 
 #ifdef MOONCAKE_KVCS_TEST_NO_SDK

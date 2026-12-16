@@ -50,22 +50,13 @@ through `pkg-config`.
 
 ## Configuration
 
-The target comes from `MOONCAKE_KVCS_EFC_CONFIG` when set. The YAML file must
-contain exactly one entry:
-
-```yaml
-mountpoints:
-  - mountpoint_index: 1
-    mountpoint_id: example-target
-```
-
-Otherwise Mooncake uses the single target in `KVCS_MOUNTPOINTS_JSON`; when that
-deployment variable is absent, the defaults are index `1` and mountpoint ID
-`kvcachestore-default`.
+Set `MOONCAKE_KVCS_MOUNTPOINT_INDEX` to the same unsigned 32-bit integer
+on all clients and Masters. Index 0 selects the whole pool. To keep using a
+previous nonzero index, set it explicitly when upgrading.
 
 | Setting | Default |
 | --- | --- |
-| `MOONCAKE_KVCS_EFC_CONFIG` | unset |
+| `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | 0 |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB |
 | `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes |
@@ -78,7 +69,7 @@ deployment variable is absent, the defaults are index `1` and mountpoint ID
 ## Capacity source
 
 Master calls the KVCS SDK 0.6.0+ `kvcs_ll_mp_stat` API and selects the entry
-whose `index` and `id` match the configured target. Its `used_bytes` and
+whose `index` matches the configured index. Its `used_bytes` and
 `total_bytes` are published through the existing `DfsUsageSnapshot`. DFS
 remains the single place for watermark configuration, metrics, scheduling, and
 eviction decisions; KVCS does not introduce a second capacity model.

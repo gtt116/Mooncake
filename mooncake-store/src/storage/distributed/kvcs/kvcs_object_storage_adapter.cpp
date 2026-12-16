@@ -45,9 +45,6 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
 
 }  // namespace
 
-KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path)
-    : efc_config_path_(std::move(efc_config_path)) {}
-
 KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(
     std::unique_ptr<KvcsDriver> driver)
     : driver_(std::move(driver)) {}
@@ -66,15 +63,11 @@ tl::expected<ObjectKey, ErrorCode> KvcsObjectStorageAdapter::EncodeKey(
 
 tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
     if (initialized_) return {};
-    uint32_t mountpoint_index = 1;
-    std::string mountpoint_id = "injected";
+    auto index = LoadKvcsMountpointIndex();
+    if (!index) return tl::make_unexpected(index.error());
     if (!driver_) {
-        auto target = LoadKvcsEfcTarget(efc_config_path_);
-        if (!target) return tl::make_unexpected(target.error());
-        auto driver = CreateKvcsLowLevelDriver(target->mountpoint_index);
+        auto driver = CreateKvcsLowLevelDriver(*index);
         if (!driver) return tl::make_unexpected(driver.error());
-        mountpoint_id = std::move(target->mountpoint_id);
-        mountpoint_index = target->mountpoint_index;
         driver_ = std::move(*driver);
     }
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -85,8 +78,7 @@ tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
         driver_->MaxKeySize() > kKvcsMaxKeySize)
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     initialized_ = true;
-    LOG(INFO) << "KVCS Low Level mountpoint_id=" << mountpoint_id
-              << ", mountpoint_index=" << mountpoint_index;
+    LOG(INFO) << "KVCS Low Level mountpoint_index=" << *index;
     return {};
 }
 
