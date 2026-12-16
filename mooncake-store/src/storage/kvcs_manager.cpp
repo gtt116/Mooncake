@@ -16,6 +16,10 @@ uint64_t KvcsManager::Expiry(uint64_t ttl) {
     return ttl ? now + std::min(ttl, UINT64_MAX - now) : 0;
 }
 KvcsManager::KvcsManager(uint64_t view) : view_(view) {}
+bool KvcsManager::Room(uint64_t size) const {
+    return work_.size() - pending_deletes_ < kQueueLimit &&
+           bytes_ <= kBytesLimit && size <= kBytesLimit - bytes_;
+}
 void KvcsManager::SetCleanup(const std::string& key, const KvcsState& state,
                              uint64_t sequence) {
     if (state.action == KvcsAction::None) {

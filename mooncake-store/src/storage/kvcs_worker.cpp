@@ -1,6 +1,11 @@
 #include "storage/kvcs_worker.h"
 
+#include <array>
+#include <cstring>
 #include "client_service.h"
+#include "device/accelerator_registry.h"
+#include "environ.h"
+#include "environment_variables.h"
 #include "storage/distributed/distributed_storage_backend.h"
 
 namespace mooncake {
@@ -11,7 +16,11 @@ int64_t Tick() {
         .count();
 }
 }  // namespace
-KvcsWorker::KvcsWorker(Client& owner) : owner_(owner), thread_() {
+KvcsWorker::KvcsWorker(Client& owner)
+    : owner_(owner),
+      sync_(Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_SYNC_WRITE,
+                            false)),
+      thread_() {
     thread_ = std::thread(&KvcsWorker::Run, this);
 }
 KvcsWorker::~KvcsWorker() {
@@ -63,18 +72,103 @@ std::vector<tl::expected<void, ErrorCode>> KvcsWorker::FinishSessions(
     }
     return results;
 }
+bool KvcsWorker::Copy(const KvcsTask& task, void* staging) {
+    std::lock_guard lock(owner_.mounted_segments_mutex_);
+    for (auto& [id, segment] : owner_.mounted_segments_) {
+        if (task.address < segment.base || task.size > segment.size ||
+            task.address - segment.base > segment.size - task.size)
+            continue;
+        auto* address = reinterpret_cast<void*>(task.address);
+        auto accelerators =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        device::PointerInfo info{};
+        if (auto* device = accelerators.FindDeviceForPointer(address, &info)) {
+            device->SetContext(info.device_id);
+            return device->Copy(staging, address, task.size,
+                                device::CopyDirection::kDeviceToHost);
+        }
+        std::memcpy(staging, address, task.size);
+        return true;
+    }
+    return false;
+}
 void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
                          std::vector<KvcsCompletion>& out) {
     auto& backend = *owner_.dfs_storage_backend_;
+    std::vector<std::vector<char>> buffers(tasks.size());
+    std::vector<DfsWriteRequest> writes;
     std::vector<std::string> deletes;
-    for (const auto& task : tasks) {
-        if (task.action != KvcsAction::Delete) return;
-        deletes.push_back(task.key);
+    std::vector<size_t> write_ids, delete_ids, ready;
+    auto descriptor = [](const KvcsTask& task) {
+        DistributedFSDescriptor desc;
+        desc.object_size = desc.aligned_size = task.size;
+        desc.shard_idx = -1;
+        return desc;
+    };
+    auto apply = [&](const auto& ids, const auto& results) {
+        for (size_t j = 0; j < ids.size(); ++j)
+            out[ids[j]].status = results.size() != ids.size()
+                                     ? ErrorCode::INTERNAL_ERROR
+                                 : results[j] ? ErrorCode::OK
+                                              : results[j].error();
+    };
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        auto& task = tasks[i];
+        if (task.action == KvcsAction::Delete) {
+            deletes.push_back(task.key);
+            delete_ids.push_back(i);
+        } else if (task.action == KvcsAction::Recover) {
+            auto exists = backend.IsExist(task.key);
+            out[i].status =
+                exists ? (*exists ? ErrorCode::OK : ErrorCode::OBJECT_NOT_FOUND)
+                       : exists.error();
+        } else {
+            buffers[i].resize(task.size);
+            auto* staging = buffers[i].data();
+            if (task.action == KvcsAction::Write) {
+                out[i].status = Copy(task, staging) ? ErrorCode::OK
+                                                    : ErrorCode::INVALID_WRITE;
+            }
+        }
     }
-    auto results = backend.BatchDeleteObjects(deletes);
-    if (results.size() != tasks.size()) return;
-    for (size_t i = 0; i < tasks.size(); ++i)
-        out[i].status = results[i] ? ErrorCode::OK : results[i].error();
+    if (!deletes.empty())
+        apply(delete_ids, backend.BatchDeleteObjects(deletes));
+    // Recheck once per batch after staging, before submitting the writes.
+    KvcsExchange req;
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        const auto& t = tasks[i];
+        if (buffers[i].empty() || out[i].status != ErrorCode::OK) continue;
+        if (t.checksum) {
+            std::vector<Slice> slices{{buffers[i].data(), t.size}};
+            auto checksum =
+                owner_.ComputeObjectChecksumForSlices(t.key, slices, t.size);
+            if (!checksum || *checksum != *t.checksum) {
+                out[i].status =
+                    checksum ? ErrorCode::CHECKSUM_MISMATCH : checksum.error();
+                continue;
+            }
+        }
+        req.prepare.push_back(out[i]);
+        ready.push_back(i);
+        out[i].status = ErrorCode::INVALID_WRITE;
+    }
+    if (ready.empty()) return;
+    auto reply = owner_.master_client_.ExchangeKvcsTasks(req);
+    if (!reply || reply->results.size() != ready.size()) return;
+    for (size_t j = 0; j < ready.size(); ++j) {
+        auto i = ready[j];
+        if (reply->results[j] != ErrorCode::OK) continue;
+        const auto& task = tasks[i];
+        auto* staging = buffers[i].data();
+        if (task.action == KvcsAction::Write) {
+            writes.push_back({task.key,
+                              descriptor(task),
+                              {{staging, task.size}},
+                              &out[i].may_have_written});
+            write_ids.push_back(i);
+        }
+    }
+    if (!writes.empty()) apply(write_ids, backend.BatchWrite(writes));
 }
 
 void KvcsWorker::Run() {

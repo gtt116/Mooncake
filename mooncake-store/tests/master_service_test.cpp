@@ -264,6 +264,62 @@ TEST_F(MasterServiceTest, KvcsStandbyRestoreAcceptsObjectStorageDfsReplica) {
     EXPECT_EQ(restored.object_size, kObjectSize);
 }
 
+TEST_F(MasterServiceTest, KvcsAsyncWriteFencesStaleWorkerAndPreservesMemory) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    auto client = PrepareSimpleSegment(service).client_id;
+    const std::string key = "async";
+    auto tenant = TenantId::Default();
+    ReplicateConfig config;
+    config.dfs_soft_pin_ttl_ms = 0;
+    auto start = service.PutStart(client, key, tenant, 64, config);
+    ASSERT_TRUE(start);
+    ASSERT_EQ(start->size(), 1u);
+    ASSERT_TRUE(start->front().kvcs_fence);
+    KvcsExchange request;
+    auto fence = *start->front().kvcs_fence;
+    request.finalize.push_back({key, fence, std::nullopt});
+    auto committed = service.ExchangeKvcsTasks(client, request);
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(committed->results.at(0), ErrorCode::OK);
+    auto before = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->replicas.size(), 1u);
+    ASSERT_TRUE(before->replicas[0].is_memory_replica());
+    config.dfs_replica_num = 1;
+    auto sync = service.PutStart(client, key, tenant, 64, config);
+    ASSERT_FALSE(sync);
+    EXPECT_EQ(sync.error(), ErrorCode::REPLICA_IS_NOT_READY);
+    request = {};
+    request.credit = 1024;
+    auto poll = service.ExchangeKvcsTasks(client, request);
+    ASSERT_TRUE(poll);
+    ASSERT_EQ(poll->tasks.size(), 1u);
+    auto task = poll->tasks.front();
+    EXPECT_EQ(task.action, KvcsAction::Write);
+    EXPECT_EQ(task.source, start->front().id);
+    request.completed.push_back(
+        {key, task.fence, ErrorCode::OK, task.source, task.target});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(generate_uuid(), request));
+    EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+    ++request.completed.front().fence.view;
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
+    EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+    request.completed.front().fence = task.fence;
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
+    auto published = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(published->replicas.size(), 2u);
+    auto dfs = published->replicas.back();
+    ASSERT_TRUE(dfs.kvcs_fence);
+    request = {};
+    request.reads.push_back(
+        {key, *dfs.kvcs_fence, ErrorCode::OBJECT_NOT_FOUND});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
+    EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+}
+
 TEST_F(MasterServiceTest, KvcsRecoversDeleteWithoutLiveReplica) {
     ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
     MasterService service;

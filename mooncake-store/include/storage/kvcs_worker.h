@@ -13,6 +13,7 @@ class KvcsWorker final {
    public:
     explicit KvcsWorker(Client& owner);
     ~KvcsWorker();
+    bool Sync() const { return sync_; }
     void RememberSession(const std::string& key, const KvcsFence& fence);
     std::vector<tl::expected<void, ErrorCode>> FinishSessions(
         const std::vector<std::string>& keys, bool revoke);
@@ -23,7 +24,9 @@ class KvcsWorker final {
     void Run();
     void Execute(const std::vector<KvcsTask>& tasks,
                  std::vector<KvcsCompletion>& results);
+    bool Copy(const KvcsTask& task, void* staging);
     Client& owner_;
+    bool sync_;
     std::mutex mutex_;
     KvcsExchange pending_;
     std::unordered_map<std::string, KvcsFence> sessions_;

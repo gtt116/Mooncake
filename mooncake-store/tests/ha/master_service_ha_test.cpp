@@ -1559,6 +1559,77 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(1u, standby.GetMetadataCount());
 }
 
+TEST_F(MasterServiceHATest, KvcsRestoreRechecksPendingWriteBeforeRemount) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("kvcs-recover")
+                      .set_oplog_batch_max_entries(2)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.ConfigureKvcsCapacityForTesting(nullptr, false, 0.9, 0.7);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(
+                                 std::make_shared<FakeBatchHaKvBackend>()));
+    const std::string key = "pending", endpoint = "old-memory";
+    auto object = MakeStandbyObject(key, endpoint);
+    object.metadata.kvcs = KvcsState{
+        KvcsAction::Write,    42,         object.metadata.replicas.front().id,
+        object.metadata.size, UINT64_MAX, 30000};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {object}, 0, {MakeStandbyMemorySegment(endpoint)}));
+    const auto client = generate_uuid();
+    KvcsExchange req;
+    req.credit = 4096;
+    auto reply = service.ExchangeKvcsTasks(client, req);
+    ASSERT_TRUE(reply);
+    ASSERT_EQ(reply->tasks.size(), 1u);
+    const auto& task = reply->tasks.front();
+    ASSERT_EQ(task.action, KvcsAction::Recover);
+    EXPECT_EQ(task.target, 42u);
+    req.completed.push_back(
+        {key, task.fence, ErrorCode::OK, task.source, task.target});
+    ++req.completed.front().fence.view;
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req));
+    EXPECT_EQ(ReplicaDescriptorsForTesting(service, kDefaultTenant, key).size(),
+              1u);
+    req.completed.front().fence = task.fence;
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req));
+    auto replicas = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(replicas);
+    EXPECT_TRUE(std::ranges::any_of(
+        replicas->replicas, [](auto& r) { return r.is_dfs_replica(); }));
+}
+
+TEST_F(MasterServiceHATest, KvcsExpiredWriteBeforeRecoveryQueuesDelete) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id("kvcs-expired")
+                              .build());
+    MasterServiceTestPeer peer(service);
+    peer.ConfigureKvcsCapacityForTesting(nullptr, false, 0.9, 0.7);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(
+                                 std::make_shared<FakeBatchHaKvBackend>()));
+    auto object = MakeStandbyObject("expired", "old-memory");
+    object.metadata.kvcs =
+        KvcsState{.action = KvcsAction::Write,
+                  .operation = 42,
+                  .source = object.metadata.replicas.front().id,
+                  .size = object.metadata.size,
+                  .deadline_ms = 1};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {object}, 0, {MakeStandbyMemorySegment("old-memory")}));
+    peer.RefreshKvcsDfsUsageForTesting();
+    KvcsExchange req;
+    req.credit = object.metadata.size;
+    auto reply = service.ExchangeKvcsTasks(generate_uuid(), req);
+    ASSERT_TRUE(reply);
+    ASSERT_EQ(reply->tasks.size(), 1u);
+    EXPECT_EQ(reply->tasks.front().action, KvcsAction::Delete);
+    EXPECT_EQ(reply->tasks.front().key, "expired");
+}
+
 TEST_F(MasterServiceHATest, RestoreRejectsInvalidReplicaIds) {
     const std::string endpoint = "standby_invalid_replica_id_segment";
     for (const ReplicaID id :
@@ -5065,6 +5136,82 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     auto replicas = service.GetReplicaList(key, kDefaultTenant);
     ASSERT_TRUE(replicas.has_value()) << toString(replicas.error());
     EXPECT_EQ(1u, replicas->replicas.size());
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest, KvcsPutAndRemovePersistAtomicIntents) {
+    const std::string cluster_id = "kvcs_ha";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(2)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.ConfigureKvcsCapacityForTesting(nullptr, false, 0.9, 0.7);
+    ASSERT_EQ(ErrorCode::OK, peer.SetBatchOpLogBackendForTesting(backend));
+    auto mounted = PrepareSimpleSegment(service, "kvcs-ha-memory");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    const auto client = mounted.client_id;
+    const std::string key = "kvcs-atomic";
+    ReplicateConfig cfg;
+    cfg.dfs_soft_pin_ttl_ms = 0;
+    auto started = service.PutStart(client, key, kDefaultTenant, 1024, cfg);
+    ASSERT_TRUE(started);
+    KvcsExchange req;
+    req.finalize.push_back({key, *started->front().kvcs_fence, std::nullopt});
+    backend->BlockTxn();
+    auto result = std::async(std::launch::async, [&] {
+        return service.ExchangeKvcsTasks(client, req);
+    });
+    EXPECT_TRUE(backend->WaitForBlockedTxn());
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(30)),
+              std::future_status::timeout);
+    backend->AllowTxn();
+    auto ack = result.get();
+    ASSERT_TRUE(ack);
+    ASSERT_EQ(ack->results.at(0), ErrorCode::OK);
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(batch.entries.size(), 2u);
+    ASSERT_EQ(batch.entries[0].op_type, OpType::PUT_END);
+    ASSERT_EQ(batch.entries[1].op_type, OpType::KVCS_STATE);
+    auto state = struct_pack::deserialize<KvcsState>(batch.entries[1].payload);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(state->action, KvcsAction::Write);
+    EXPECT_EQ(state->source, started->front().id);
+    req = {};
+    req.credit = 4096;
+    auto work = service.ExchangeKvcsTasks(client, req);
+    ASSERT_TRUE(work);
+    ASSERT_EQ(work->tasks.size(), 1u);
+    auto task = work->tasks.front();
+    req.completed.push_back(
+        {key, task.fence, ErrorCode::OK, task.source, task.target});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req));
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(batch.entries.size(), 2u);
+    auto committed =
+        struct_pack::deserialize<MetadataPayload>(batch.entries[0].payload);
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(committed->replicas.size(), 2u);
+    state = struct_pack::deserialize<KvcsState>(batch.entries[1].payload);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(state->action, KvcsAction::None);
+    ASSERT_TRUE(service.Remove(key, kDefaultTenant, true));
+    ReadBatchEventually(storage, 4, batch);
+    ASSERT_EQ(batch.entries.size(), 2u);
+    EXPECT_EQ(batch.entries.front().op_type, OpType::REMOVE);
+    state = struct_pack::deserialize<KvcsState>(batch.entries[1].payload);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(state->action, KvcsAction::Delete);
+    req.completed.clear();
+    auto cleanup = service.ExchangeKvcsTasks(generate_uuid(), req);
+    ASSERT_TRUE(cleanup);
+    ASSERT_EQ(cleanup->tasks.size(), 1u);
+    EXPECT_EQ(cleanup->tasks.front().action, KvcsAction::Delete);
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,

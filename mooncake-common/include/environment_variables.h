@@ -150,6 +150,7 @@ struct DistributedStorageEnvironmentVariables {
 };
 
 struct KvcsEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_SYNC_WRITE);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_KVCS_EFC_SOCKET);
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_KVCS_MAX_VALUE_SIZE);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_MAX_KEY_SIZE);

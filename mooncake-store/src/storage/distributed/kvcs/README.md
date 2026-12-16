@@ -7,8 +7,11 @@ logical DFS replica. Its lifetime is independent of the client that wrote it.
 
 ## Write and read semantics
 
-A successful Put waits for KVCS. Set `replica_num=0, dfs_replica_num=1`
-to request only a DFS replica.
+A successful default Put commits memory. The Master schedules a background
+write on a client holding the data. A full queue, unavailable storage or loss
+of the last source can leave the object without a DFS replica. Request
+`dfs_replica_num=1` or enable synchronous writes to require DFS before success.
+Use `replica_num=0, dfs_replica_num=1` for DFS only.
 
 **A key always identifies the same bytes**, including across Upsert, Remove
 and recreation. The adapter queries `mc1:<hex(logical_key)>` and writes only
@@ -25,6 +28,7 @@ the whole pool. The existing DFS eviction switch and watermarks apply.
 | Variable | Default | Scope |
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | All processes, one unsigned 32-bit index |
+| `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` | SDK |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB | SDK |
 | `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes | SDK, after encoding |

@@ -588,7 +588,8 @@ Client::~Client() {
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
     if (kvcs_worker_) {
-        client_cfg.dfs_replica_num = 1;
+        if (kvcs_worker_->Sync() && !client_cfg.dfs_replica_num)
+            client_cfg.dfs_replica_num = 1;
         client_cfg.dfs_soft_pin_ttl_ms = 0;
     }
     if (!host_id_.empty()) {

@@ -1560,6 +1560,7 @@ class MasterService {
     KvcsSequence CommitKvcs(const std::string& key, ObjectMetadata& metadata);
     void RestoreKvcs(const std::string& key, const KvcsState& state,
                      ObjectMetadata* metadata);
+    bool BindKvcsMemory(const Replica& memory, KvcsTask& task, UUID& client);
     void CompleteKvcs(const UUID& client, const KvcsCompletion& result,
                       bool expired = false);
     tl::expected<void, ErrorCode> RevokeKvcs(const UUID& client,

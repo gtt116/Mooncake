@@ -42,6 +42,9 @@ class KvcsManager final {
         bool may_have_written = false;
         uint64_t deleting_bytes = 0;
     };
+    static constexpr size_t kQueueLimit = 4096;
+    static constexpr uint64_t kBytesLimit = 512ULL << 20;
+    bool Room(uint64_t size) const;
     void Replace(const std::string& key, Work work);
     void SetCleanup(const std::string& key, const KvcsState& state,
                     uint64_t sequence);
