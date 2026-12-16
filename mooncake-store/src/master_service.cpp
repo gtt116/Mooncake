@@ -5937,6 +5937,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (use_kvcs_)
+        return PutStart(client_id, key, tenant_id, slice_length, config);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "upsert_start");

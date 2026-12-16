@@ -2106,6 +2106,14 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     if (!start_result) {
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
+            if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+                object_checksum) {
+                auto existing = master_client_.GetReplicaList(key);
+                if (!existing) return tl::unexpected(existing.error());
+                if (existing->object_checksum &&
+                    existing->object_checksum != object_checksum)
+                    return tl::unexpected(ErrorCode::CHECKSUM_MISMATCH);
+            }
             VLOG(1) << "object_already_exists key=" << key;
             return {};
         }
@@ -2288,6 +2296,8 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return Put(key, slices, config);
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2806,6 +2816,19 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
     for (size_t i : already_exists) {
         auto& op = ops[active_indices[i]];
         if (!op.IsResolved() && op.replicas.empty()) {
+            if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+                op.object_checksum) {
+                auto existing = master_client_.GetReplicaList(op.key);
+                if (!existing ||
+                    (existing->object_checksum &&
+                     existing->object_checksum != op.object_checksum)) {
+                    op.SetTerminalError(!existing
+                                            ? existing.error()
+                                            : ErrorCode::CHECKSUM_MISMATCH,
+                                        PutOperationState::MASTER_FAILED);
+                    continue;
+                }
+            }
             op.SetTerminalError(ErrorCode::OBJECT_ALREADY_EXISTS,
                                 PutOperationState::MASTER_FAILED,
                                 "Master failed to start put operation");
@@ -3728,6 +3751,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return BatchPut(keys, batched_slices, config, stager, group_by_target);
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(

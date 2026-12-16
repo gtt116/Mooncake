@@ -29,8 +29,30 @@ class MemoryDriver final : public KvcsDriver {
         return stats_;
     }
 
+    bool short_result = false;
+    size_t items_written = 0;
+    size_t queries = 0;
+    KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
+        ++queries;
+        if (short_result) return {};
+        KvcsIoResults results(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto& key = keys[i].logical_key;
+            if (key == EncodeKvcsKey("timeout")) {
+                results[i] = tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+            } else if (!values_.contains(key)) {
+                results[i] = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+                if (key == EncodeKvcsKey("race")) values_[key] = "win";
+            } else if (keys[i].size && keys[i].size != values_.at(key).size()) {
+                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+        }
+        return results;
+    }
+
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
         ++put_calls_;
+        items_written += requests.size();
         KvcsIoResults results;
         for (const auto& request : requests) {
             if (values_.contains(request.logical_key)) {
@@ -232,18 +254,21 @@ TEST(KvcsObjectStorageAdapterTest, GetRejectsMasterSizeMismatch) {
     EXPECT_EQ(result[0].error(), ErrorCode::FILE_READ_FAIL);
 }
 
-TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
+TEST(KvcsObjectStorageAdapterTest, PutReusesAndKeepsErrorsIsolated) {
     auto adapter = MakeAdapter();
     ASSERT_TRUE(adapter.Init());
     std::string first = "one";
     iovec first_iov{first.data(), first.size()};
     ASSERT_TRUE(adapter.PutBatch({{"key", &first_iov, 1}})[0]);
+    std::string wrong_size = "longer";
+    EXPECT_EQ(adapter.Put("key", wrong_size).error(),
+              ErrorCode::INVALID_PARAMS);
     std::string replacement = "new";
     iovec replacement_iov{replacement.data(), replacement.size()};
     ASSERT_TRUE(adapter.PutBatch({{"key", &replacement_iov, 1}})[0]);
     std::string output(replacement.size(), '\0');
     ASSERT_TRUE(adapter.GetBatch({{"key", output.data(), output.size()}})[0]);
-    EXPECT_EQ(output, replacement);
+    EXPECT_EQ(output, first);
 
     std::string second = "two";
     iovec invalid_iov{nullptr, second.size()};
@@ -295,6 +320,38 @@ TEST(KvcsCapacityProviderTest, UsesOnlyPoolTotal) {
     EXPECT_FALSE(duplicate.GetCapacity());
 }
 
+TEST(KvcsObjectStorageAdapterTest, QueryBeforePutAndRecheckConflict) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* d = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+    std::string value = "win";
+    iovec v{value.data(), value.size()};
+    ASSERT_TRUE(adapter.Put("hit", value));
+    bool hit = true, timeout = true, miss = false, race = true;
+    auto results = adapter.PutBatch({{"hit", &v, 1, &hit},
+                                     {"timeout", &v, 1, &timeout},
+                                     {"miss", &v, 1, &miss},
+                                     {"race", &v, 1, &race}});
+    ASSERT_EQ(results.size(), 4u);
+    EXPECT_TRUE(results[0]);
+    EXPECT_EQ(results[1].error(), ErrorCode::RPC_TIMEOUT);
+    EXPECT_TRUE(results[2]);
+    EXPECT_TRUE(results[3]);
+    EXPECT_FALSE(hit);
+    EXPECT_FALSE(timeout);
+    EXPECT_TRUE(miss);
+    EXPECT_FALSE(race);
+    EXPECT_EQ(d->queries, 3u);
+    EXPECT_EQ(d->items_written, 3u);
+    ASSERT_TRUE(adapter.Put("hit", value));
+    EXPECT_EQ(d->put_calls(), 2u);
+    d->short_result = true;
+    EXPECT_EQ(adapter.Put("short", value).error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(d->put_calls(), 2u);
+    EXPECT_TRUE(d->deleted_keys().empty());
+}
+
 #ifdef MOONCAKE_KVCS_TEST_NO_SDK
 TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
     ScopedEfcEnvironment environment;
@@ -320,7 +377,12 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     const KvcsIoRequest put{.logical_key = "pr1-mock-roundtrip",
                             .slices = {{value.data(), value.size()}},
                             .size = value.size()};
+    auto absent = driver.BatchQuery({&put, 1});
+    ASSERT_EQ(absent.size(), 1u);
+    ASSERT_FALSE(absent[0]);
+    EXPECT_EQ(absent[0].error(), ErrorCode::OBJECT_NOT_FOUND);
     ASSERT_TRUE(driver.BatchPut({&put, 1})[0]);
+    ASSERT_TRUE(driver.BatchQuery({&put, 1}).at(0));
 
     std::string output(value.size(), '\0');
     const KvcsIoRequest get{.logical_key = put.logical_key,

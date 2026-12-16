@@ -27,6 +27,7 @@ struct DfsWriteRequest {
     std::string key;
     DistributedFSDescriptor descriptor;
     std::vector<Slice> slices;
+    bool* may_have_written = nullptr;
 };
 
 struct DfsReadRequest {

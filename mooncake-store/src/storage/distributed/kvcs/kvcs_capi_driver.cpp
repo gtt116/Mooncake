@@ -77,9 +77,9 @@ tl::expected<Config, ErrorCode> ReadConfig() {
 ErrorCode CallError(int status) {
     const auto code = status < 0 ? -static_cast<int64_t>(status) : status;
     switch (code) {
+        // Only an item status can establish that a particular key is absent.
         case KVCS_NOT_FOUND:
         case KVCS_NAMESPACE_NOT_FOUND:
-            return ErrorCode::OBJECT_NOT_FOUND;
         case KVCS_INCOMPLETE:
         case KVCS_UNAVAILABLE:
         case KVCS_INVALID_MOUNT_POINT:
@@ -109,7 +109,14 @@ ErrorCode ItemError(int status) {
         case ENOSPC:
         case ENOMEM:
             return ErrorCode::NO_AVAILABLE_HANDLE;
+        case EIO:
+        case EAGAIN:
+        case ECONNRESET:
+        case ECONNREFUSED:
+        case EHOSTUNREACH:
+        case ENETUNREACH:
         case ENODEV:
+        case KVCS_INVALID_MOUNT_POINT:
             return ErrorCode::DFS_SERVICE_UNAVAILABLE;
         case ETIMEDOUT:
             return ErrorCode::RPC_TIMEOUT;
@@ -225,6 +232,56 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                              .used_bytes = stat.used_bytes});
         }
         return stats;
+    }
+
+    KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
+        if (!client_)
+            return Errors<KvcsIoResults>(keys.size(),
+                                         ErrorCode::INTERNAL_ERROR);
+        KvcsIoResults results(keys.size());
+        auto indices = CollectValidIndices(
+            keys,
+            [this](const KvcsIoRequest& key) {
+                return IsKvcsKeyStringSafe(key.logical_key,
+                                           config_.max_key_size);
+            },
+            results);
+        const size_t limit = config_.max_keys_per_batch;
+        for (size_t begin = 0; begin < indices.size(); begin += limit) {
+            const int count =
+                static_cast<int>(std::min(limit, indices.size() - begin));
+            std::vector<const char*> names(count);
+            std::vector<kvcs_query_result_t> native(count);
+            for (int i = 0; i < count; ++i)
+                names[i] = keys[indices[begin + i]].logical_key.c_str();
+            const int rc = kvcs_ll_batch_query(
+                client_, names.data(), count, native.data(), count,
+                DeadlineNs(config_.operation_timeout_ms), &options_);
+            if (rc != count) {
+                auto error = rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
+                SetBatchError(results, indices, begin, count, error);
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    const auto& item = native[i];
+                    const std::string_view status(
+                        item.status, strnlen(item.status, sizeof(item.status)));
+                    const auto expected = keys[indices[begin + i]].size;
+                    if (status == "ok" &&
+                        (item.total_size < 0 ||
+                         (expected && item.total_size > 0 &&
+                          static_cast<uint64_t>(item.total_size) != expected)))
+                        results[indices[begin + i]] =
+                            tl::unexpected(ErrorCode::INVALID_PARAMS);
+                    else if (status != "ok")
+                        results[indices[begin + i]] = tl::make_unexpected(
+                            status == "not_found"
+                                ? ErrorCode::OBJECT_NOT_FOUND
+                                : ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+            }
+            kvcs_query_result_free(native.data(), count);
+        }
+        return results;
     }
 
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {

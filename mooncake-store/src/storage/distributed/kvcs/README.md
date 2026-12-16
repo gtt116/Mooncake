@@ -22,16 +22,17 @@ The value must be nonempty and no larger than
 before provider I/O. The initial configuration is single-tenant, and the
 adapter maps each logical key to one printable provider key.
 
-Supported operations are Put, Get, Upsert, single-key Remove, and BatchRemove.
-Upsert reuses Mooncake's existing Master state machine; at the adapter boundary
-it is Delete followed by the insert-only KVCS Put. Replacement is not atomic:
-if Put fails after Delete, the previous provider value is not restored.
+**A key always identifies the same bytes**, including across Upsert, Remove
+and recreation. The adapter queries `mc1:<hex(logical_key)>` and writes only
+confirmed misses. A concurrent create is queried again. A delete already
+sent before recreation may cause a cache miss. A confirmed miss removes the
+observed replica, preserving any memory copies. Storage errors alone do not
+invalidate a committed replica.
 
 Remove and BatchRemove first use the existing Master metadata removal, then
 delete only the keys whose metadata removal succeeded. A provider delete error
 is returned but does not recreate Master metadata, so an unreachable provider
-value can remain until a later write pre-deletes the same key or KVCS reclaims
-it. RemoveByRegex and RemoveAll return `NOT_SUPPORTED` because the Low Level
+value can remain until KVCS reclaims it. RemoveByRegex and RemoveAll return `NOT_SUPPORTED` because the Low Level
 interface does not provide the required listing and conditional bulk-delete
 contract.
 
