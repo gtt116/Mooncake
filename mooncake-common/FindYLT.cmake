@@ -17,12 +17,12 @@ else()
       CACHE BOOL "Enable yalantinglibs ibverbs support")
 endif()
 
-set(YLT_COMMIT 45c6463c0afbcc46262e373effa30635be3846a0)
+set(YLT_COMMIT de066540b0089818045c5434de9dfd2cef921196)
 FetchContent_Declare(
   yalantinglibs
   URL ${GH_MIRROR}https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz
   URL_HASH
-    SHA256=baa6b5c9ffcc0af8252742bba8f0fb9c6d37387c13b2ff5b26d29c6aaff6ee37)
+    SHA256=c1e8c188394fa5e70930136174cfa032e49aae74e1401d61434141dd92b13821)
 
 # Exclude from install for CMake before 3.28
 FetchContent_GetProperties(yalantinglibs)
