@@ -30,7 +30,9 @@ KvcsWorker::~KvcsWorker() {
 void KvcsWorker::Read(const std::string& key, const Replica::Descriptor& desc,
                       ErrorCode status) {
     if (!desc.is_dfs_replica()) return;
-    if (!desc.kvcs_fence || status != ErrorCode::OBJECT_NOT_FOUND) return;
+    if (!desc.kvcs_fence ||
+        (status != ErrorCode::OK && status != ErrorCode::OBJECT_NOT_FOUND))
+        return;
     std::lock_guard lock(mutex_);
     if (pending_.reads.size() < 4096)
         pending_.reads.push_back({key, *desc.kvcs_fence, status});
@@ -72,7 +74,7 @@ std::vector<tl::expected<void, ErrorCode>> KvcsWorker::FinishSessions(
     }
     return results;
 }
-bool KvcsWorker::Copy(const KvcsTask& task, void* staging) {
+bool KvcsWorker::Copy(const KvcsTask& task, void* staging, bool publish) {
     std::lock_guard lock(owner_.mounted_segments_mutex_);
     for (auto& [id, segment] : owner_.mounted_segments_) {
         if (task.address < segment.base || task.size > segment.size ||
@@ -84,10 +86,15 @@ bool KvcsWorker::Copy(const KvcsTask& task, void* staging) {
         device::PointerInfo info{};
         if (auto* device = accelerators.FindDeviceForPointer(address, &info)) {
             device->SetContext(info.device_id);
-            return device->Copy(staging, address, task.size,
-                                device::CopyDirection::kDeviceToHost);
+            return publish ? device->Copy(address, staging, task.size,
+                                          device::CopyDirection::kHostToDevice)
+                           : device->Copy(staging, address, task.size,
+                                          device::CopyDirection::kDeviceToHost);
         }
-        std::memcpy(staging, address, task.size);
+        if (publish)
+            std::memcpy(address, staging, task.size);
+        else
+            std::memcpy(staging, address, task.size);
         return true;
     }
     return false;
@@ -96,9 +103,10 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
                          std::vector<KvcsCompletion>& out) {
     auto& backend = *owner_.dfs_storage_backend_;
     std::vector<std::vector<char>> buffers(tasks.size());
+    std::vector<DfsReadRequest> reads;
     std::vector<DfsWriteRequest> writes;
     std::vector<std::string> deletes;
-    std::vector<size_t> write_ids, delete_ids, ready;
+    std::vector<size_t> read_ids, write_ids, delete_ids, ready;
     auto descriptor = [](const KvcsTask& task) {
         DistributedFSDescriptor desc;
         desc.object_size = desc.aligned_size = task.size;
@@ -125,15 +133,22 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
         } else {
             buffers[i].resize(task.size);
             auto* staging = buffers[i].data();
-            if (task.action == KvcsAction::Write) {
-                out[i].status = Copy(task, staging) ? ErrorCode::OK
-                                                    : ErrorCode::INVALID_WRITE;
+            if (task.action == KvcsAction::Promote) {
+                reads.push_back(
+                    {task.key, descriptor(task), {{staging, task.size}}});
+                read_ids.push_back(i);
+            } else if (task.action == KvcsAction::Write) {
+                out[i].status = Copy(task, staging, false)
+                                    ? ErrorCode::OK
+                                    : ErrorCode::INVALID_WRITE;
             }
         }
     }
     if (!deletes.empty())
         apply(delete_ids, backend.BatchDeleteObjects(deletes));
-    // Recheck once per batch after staging, before submitting the writes.
+    if (!reads.empty()) apply(read_ids, backend.BatchRead(reads));
+    // Recheck once per batch after staging, before either publishing to a
+    // memory address or submitting the physical writes.
     KvcsExchange req;
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& t = tasks[i];
@@ -166,6 +181,8 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
                               {{staging, task.size}},
                               &out[i].may_have_written});
             write_ids.push_back(i);
+        } else if (Copy(task, staging, true)) {
+            out[i].status = ErrorCode::OK;
         }
     }
     if (!writes.empty()) apply(write_ids, backend.BatchWrite(writes));

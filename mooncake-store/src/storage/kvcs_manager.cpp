@@ -1,11 +1,25 @@
 #include "storage/kvcs_manager.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
+#include <stdexcept>
 #include <utility>
 #include <glog/logging.h>
 
 namespace mooncake {
+namespace {
+uint64_t Setting(const char* name, uint64_t fallback) {
+    const char* value = std::getenv(name);
+    if (!value) return fallback;
+    auto end = value + std::string_view(value).size();
+    uint32_t result;
+    auto [ptr, ec] = std::from_chars(value, end, result);
+    if (ec != std::errc{} || ptr != end) throw std::invalid_argument(name);
+    return result;
+}
+}  // namespace
 uint64_t KvcsManager::Now() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -15,7 +29,64 @@ uint64_t KvcsManager::Expiry(uint64_t ttl) {
     const auto now = Now();
     return ttl ? now + std::min(ttl, UINT64_MAX - now) : 0;
 }
-KvcsManager::KvcsManager(uint64_t view) : view_(view) {}
+KvcsManager::KvcsManager(uint64_t view) : view_(view) {
+    threshold_ = Setting("MOONCAKE_KVCS_PROMOTION_THRESHOLD", 2);
+    window_ms_ = Setting("MOONCAKE_KVCS_PROMOTION_WINDOW_SEC", 60) * 1000;
+}
+void KvcsManager::ConfigureCapacity(std::unique_ptr<KvcsCapacityProvider> p,
+                                    bool enabled, double high, double low) {
+    provider_ = std::move(p);
+    eviction_ = enabled;
+    high_ = high;
+    low_ = low;
+}
+DfsUsageSnapshot KvcsManager::Usage() const {
+    std::lock_guard lock(mutex_);
+    return usage_;
+}
+std::vector<std::pair<std::string, uint64_t>> KvcsManager::Refresh() {
+    std::vector<QueueItem> cold;
+    if (!provider_) return cold;
+    auto usage = provider_->GetCapacity();
+    std::lock_guard lock(mutex_);
+    usage_ = usage.value_or(DfsUsageSnapshot{});
+    if (!eviction_ || !usage || !usage->enabled ||
+        usage->used_bytes < high_ * usage->capacity_bytes)
+        return cold;
+    for (const auto& key : lru_) cold.emplace_back(key, entries_.at(key).id);
+    return cold;
+}
+void KvcsManager::Track(const std::string& key, uint64_t id, uint64_t size) {
+    std::lock_guard lock(mutex_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        if (it->second.id == id) return;
+        lru_.erase(it->second.position);
+        entries_.erase(it);
+    }
+    entries_.emplace(key, Entry{id, size, lru_.insert(lru_.end(), key), {}});
+}
+bool KvcsManager::Hit(const std::string& key, uint64_t id) {
+    std::lock_guard lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || it->second.id != id) return false;
+    auto& entry = it->second;
+    lru_.splice(lru_.end(), lru_, entry.position);
+    if (!threshold_ || work_.contains(key)) return false;
+    auto& hits = entry.hits;
+    const auto now = Now();
+    std::erase_if(hits, [&](uint64_t t) { return t + window_ms_ < now; });
+    hits.push_back(now);
+    if (hits.size() < threshold_) return false;
+    hits.clear();
+    return true;
+}
+bool KvcsManager::CanEvict(const std::string& key, uint64_t id) const {
+    std::lock_guard lock(mutex_);
+    auto it = entries_.find(key);
+    return it != entries_.end() && it->second.id == id &&
+           !work_.contains(key) && !front_.contains(key);
+}
 bool KvcsManager::Room(uint64_t size) const {
     return work_.size() - pending_deletes_ < kQueueLimit &&
            bytes_ <= kBytesLimit && size <= kBytesLimit - bytes_;

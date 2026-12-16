@@ -20,8 +20,10 @@ sent before recreation may cause a cache miss. A confirmed miss removes the
 observed replica, preserving any memory copies. Storage errors alone do not
 invalidate a committed replica.
 
-Capacity comes from the selected `kvcs_ll_mp_stat` row. Index 0 denotes
-the whole pool. The existing DFS eviction switch and watermarks apply.
+The Master evicts DFS independently of DRAM. Capacity comes from the selected
+`kvcs_ll_mp_stat` row. Index 0 denotes the whole pool. The existing DFS
+eviction switch, interval and watermarks apply. Successful foreground DFS
+reads can promote a hot object to DRAM while keeping DFS.
 
 ## Settings
 
@@ -29,6 +31,8 @@ the whole pool. The existing DFS eviction switch and watermarks apply.
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | All processes, one unsigned 32-bit index |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client |
+| `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master, zero disables promotion |
+| `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` | SDK |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB | SDK |
 | `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes | SDK, after encoding |
@@ -43,6 +47,6 @@ the whole pool. The existing DFS eviction switch and watermarks apply.
 Upgrade all Masters and clients together before enabling the backend. OpLog
 batches containing a replica image and a KVCS operation require room for at
 least two entries. A standby restores pending writes and deletes.
-Worker assignments are transient.
+Worker assignments and heat are transient.
 An ambiguous write timeout leaves a cleanup record for investigation because
 a late write can still recreate the object.

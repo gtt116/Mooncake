@@ -141,8 +141,7 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(MasterServiceTestPeer::UsesKvcs(service));
 }
 
-TEST_F(MasterServiceTest,
-       KvcsCapacityWatermarkEvictsDfsReplicaAndProviderData) {
+TEST_F(MasterServiceTest, KvcsCapacityWatermarkEvictsOnlyDfsAndQueuesDelete) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
     ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
@@ -174,25 +173,26 @@ TEST_F(MasterServiceTest,
                                TenantId::Default(), ReplicaType::ALL));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-    driver_state->fail_delete = true;
     peer.RefreshKvcsDfsUsageForTesting();
-    auto unchanged =
-        service.GetReplicaList(std::string(key), TenantId::Default());
-    ASSERT_TRUE(unchanged);
-    ASSERT_EQ(unchanged->replicas.size(), 2u);
-    ASSERT_EQ(driver_state->deleted_keys.size(), 1u);
-
-    driver_state->fail_delete = false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+    KvcsExchange poll;
+    poll.credit = 1024;
+    auto work = service.ExchangeKvcsTasks(context.client_id, poll);
+    ASSERT_TRUE(work);
+    ASSERT_EQ(work->tasks.size(), 1u);
+    const auto& task = work->tasks.front();
+    EXPECT_EQ(task.action, KvcsAction::Delete);
+    EXPECT_EQ(task.key, key);
+    poll.completed.push_back(
+        {task.key, task.fence, ErrorCode::OBJECT_NOT_FOUND});
+    ASSERT_TRUE(
+        service.ExchangeKvcsTasks(context.client_id, poll)->tasks.empty());
 
     auto remaining =
         service.GetReplicaList(std::string(key), TenantId::Default());
     ASSERT_TRUE(remaining);
     ASSERT_EQ(remaining->replicas.size(), 1u);
     EXPECT_TRUE(remaining->replicas.front().is_memory_replica());
-    ASSERT_EQ(driver_state->deleted_keys.size(), 2u);
-    EXPECT_EQ(driver_state->deleted_keys.back(), EncodeKvcsKey(key));
 
     const auto usage = service.GetStorageUsageSnapshot().dfs;
     EXPECT_TRUE(usage.enabled);
@@ -318,6 +318,45 @@ TEST_F(MasterServiceTest, KvcsAsyncWriteFencesStaleWorkerAndPreservesMemory) {
         {key, *dfs.kvcs_fence, ErrorCode::OBJECT_NOT_FOUND});
     ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
     EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+}
+
+TEST_F(MasterServiceTest, KvcsPromotesOnlyOnConfirmedReadsAndKeepsDfs) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    auto client = PrepareSimpleSegment(service).client_id;
+    const std::string key = "promote";
+    auto tenant = TenantId::Default();
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.dfs_replica_num = 1;
+    auto start = service.PutStart(client, key, tenant, 64, config);
+    ASSERT_TRUE(start);
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+    KvcsExchange req;
+    req.credit = 1024;
+    auto dfs = service.GetReplicaList(key, tenant)->replicas.front();
+    ASSERT_TRUE(dfs.kvcs_fence);
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(service.GetReplicaList(key, tenant));
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req)->tasks.empty());
+    req.reads.push_back({key, *dfs.kvcs_fence});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req)->tasks.empty());
+    auto poll = service.ExchangeKvcsTasks(client, req);
+    ASSERT_TRUE(poll);
+    ASSERT_EQ(poll->tasks.size(), 1u);
+    auto task = poll->tasks.front();
+    EXPECT_EQ(task.action, KvcsAction::Promote);
+    EXPECT_EQ(task.source, dfs.id);
+    EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+    req.reads.clear();
+    req.completed.push_back(
+        {key, task.fence, ErrorCode::OK, task.source, task.target});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, req)->tasks.empty());
+    auto result = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 2u);
+    EXPECT_EQ(result->replicas.front().id, dfs.id);
+    EXPECT_TRUE(result->replicas.back().is_memory_replica());
 }
 
 TEST_F(MasterServiceTest, KvcsRecoversDeleteWithoutLiveReplica) {

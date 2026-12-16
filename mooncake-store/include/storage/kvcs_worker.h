@@ -24,7 +24,7 @@ class KvcsWorker final {
     void Run();
     void Execute(const std::vector<KvcsTask>& tasks,
                  std::vector<KvcsCompletion>& results);
-    bool Copy(const KvcsTask& task, void* staging);
+    bool Copy(const KvcsTask& task, void* staging, bool publish);
     Client& owner_;
     bool sync_;
     std::mutex mutex_;

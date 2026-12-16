@@ -67,7 +67,6 @@ class ShardAllocator;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
 class KvcsManager;
-class KvcsCapacityProvider;
 
 // Forward declarations
 class AllocationStrategy;
@@ -1540,9 +1539,7 @@ class MasterService {
     void RunDfsEviction();
     void RunShardDfsEviction();
     void RunBucketDfsEviction();
-    void InitKvcsDfsEviction();
     void RefreshKvcsDfsUsage();
-    void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
     tl::expected<void, ErrorCode> CommitPutEnd(const UUID& client_id,
                                                const ObjectMeta& object_meta,
                                                const TenantId& tenant_id,
@@ -1561,6 +1558,7 @@ class MasterService {
     void RestoreKvcs(const std::string& key, const KvcsState& state,
                      ObjectMetadata* metadata);
     bool BindKvcsMemory(const Replica& memory, KvcsTask& task, UUID& client);
+    void PromoteKvcs(const KvcsCompletion& hit);
     void CompleteKvcs(const UUID& client, const KvcsCompletion& result,
                       bool expired = false);
     tl::expected<void, ErrorCode> RevokeKvcs(const UUID& client,
@@ -1676,8 +1674,6 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
-    struct KvcsDfsEviction;
-    std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2103,13 +2099,7 @@ class MasterService {
     bool enable_dfs_{false};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsManager> kvcs_;
-    std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
-    bool dfs_kvcs_eviction_enabled_{false};
-    double dfs_kvcs_eviction_high_watermark_{0.9};
-    double dfs_kvcs_eviction_low_watermark_{0.7};
-    mutable std::mutex dfs_kvcs_usage_mutex_;
-    DfsUsageSnapshot dfs_kvcs_usage_;
     std::unique_ptr<DfsAllocatorInterface> dfs_allocator_;
     ShardAllocator* shard_allocator_{nullptr};
     ImmutableBucketAllocator* bucket_allocator_{nullptr};

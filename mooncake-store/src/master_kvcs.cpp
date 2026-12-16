@@ -145,6 +145,8 @@ MasterService::KvcsSequence MasterService::CommitKvcs(
         k.Replace(key, std::move(work));
     } else if (dfs) {
         k.Drop(key);
+        lock.unlock();
+        k.Track(key, dfs->id(), size);
     }
     return saved;
 }
@@ -188,6 +190,12 @@ tl::expected<void, ErrorCode> MasterService::RevokeKvcs(const UUID& client,
 void MasterService::RestoreKvcs(const std::string& key, const KvcsState& state,
                                 ObjectMetadata* m) {
     auto& k = *kvcs_;
+    if (m) {
+        if (auto* dfs = m->GetFirstReplica(&Replica::fn_is_dfs_replica)) {
+            k.Track(key, dfs->id(), m->TotalLength());
+            return;
+        }
+    }
     if (state.action == KvcsAction::None) return;
     KvcsManager::Work job;
     job.state = state;
@@ -213,6 +221,43 @@ void MasterService::RestoreKvcs(const std::string& key, const KvcsState& state,
         }
     }
     k.Replace(key, std::move(job));
+}
+
+void MasterService::PromoteKvcs(const KvcsCompletion& hit) {
+    auto& k = *kvcs_;
+    if (!k.Current(hit.fence) || !k.Hit(hit.key, hit.fence.id) ||
+        segment_manager_.GetMemoryUsage().used_ratio() >=
+            eviction_high_watermark_ratio_)
+        return;
+    std::shared_lock shared(master_state_mutex_);
+    MetadataAccessorRW a(
+        this, MakeObjectIdentityForRequest(hit.key, TenantId::Default()));
+    if (!a.Exists() || a.InProcessing() || a.HasReplicationTask()) return;
+    auto& m = a.Get();
+    auto* dfs = m.GetReplicaByID(hit.fence.id);
+    if (!dfs || !dfs->is_dfs_replica() || !dfs->is_completed() ||
+        m.HasReplica(&Replica::fn_is_memory_replica) || !m.group_id.empty())
+        return;
+    const auto size = m.TotalLength();
+    if (!a.Grow(size)) return;
+    auto memory = AllocateReplicas(hit.key, size, ReplicateConfig{}, "");
+    if (!memory || memory->size() != 1) return;
+    KvcsManager::Work w;
+    w.task.key = hit.key;
+    w.task.action = KvcsAction::Promote;
+    w.task.size = size;
+    w.task.source = dfs->id();
+    w.task.target = memory->front().id();
+    w.task.checksum = m.GetPart(0).checksum();
+    if (!BindKvcsMemory(memory->front(), w.task, w.worker)) return;
+    std::lock_guard lock(k.mutex_);
+    if (!k.Current(hit.fence) || !k.Room(size) || k.work_.contains(hit.key))
+        return;
+    w.state = {KvcsAction::Promote, k.Next(), dfs->id(), size,
+               KvcsManager::Expiry(kTaskTtlMs)};
+    dfs->inc_refcnt();
+    m.AddReplicas(std::move(*memory));
+    k.Replace(hit.key, std::move(w));
 }
 
 // Called under the object lock. A queued delete cannot be dispatched until
@@ -258,6 +303,13 @@ MasterService::KvcsSequence MasterService::RemoveKvcs(
                 FinalizeRemovedReplicasAfterDurable(e, ids);
         });
     if (!saved) return saved;
+    if (dfs) {
+        auto current = k.entries_.find(key);
+        if (current != k.entries_.end()) {
+            k.lru_.erase(current->second.position);
+            k.entries_.erase(current);
+        }
+    }
     k.SetCleanup(key, state, *saved);
     lock.unlock();
     if (enable_oplog_) {
@@ -312,6 +364,36 @@ void MasterService::CompleteKvcs(const UUID& client,
         return;
     }
     auto* source = m ? m->GetReplicaByID(w.task.source) : nullptr;
+    if (w.state.action == KvcsAction::Promote) {
+        auto* target = m ? m->GetReplicaByID(w.task.target) : nullptr;
+        // After granting copy permission the buffer belongs to the worker
+        // until completion or unmount, even when publication has timed out.
+        if (expired && w.copying && target && !target->has_invalid_mem_handle())
+            return;
+        if (source && source->get_refcnt()) source->dec_refcnt();
+        if (target && target->is_processing()) {
+            if (success && source && source->is_completed() &&
+                !target->has_invalid_mem_handle()) {
+                target->mark_complete();
+                if (enable_oplog_ && !AppendOpLogVisibleBeforeDurable(
+                                         OpType::PUT_END, m->tenant_id.value(),
+                                         key, SerializeMetadataForOpLog(*m)))
+                    target->mark_processing();
+            }
+            if (target->is_processing()) {
+                ++k.failed_promotions_;
+                EraseReplicasWithCacheTotalAccounting(
+                    *m,
+                    [&](const Replica& r) { return r.id() == w.task.target; });
+            } else {
+                ++k.promoted_;
+                SyncCacheTotalAccounting(*m);
+                PublishKvStored(key, *m, m->tenant_id);
+            }
+        }
+        k.Drop(key);
+        return;
+    }
     if (success && m && source && source->is_completed() &&
         !source->has_invalid_mem_handle()) {
         DistributedFSDescriptor desc;
@@ -319,6 +401,7 @@ void MasterService::CompleteKvcs(const UUID& client,
         desc.shard_idx = -1;
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(desc), ReplicaStatus::COMPLETE);
+        auto id = replicas.front().id();
         std::vector<Replica::Descriptor> post;
         for (auto& r : m->GetAllReplicas())
             if (r.is_completed()) post.push_back(r.get_descriptor());
@@ -344,6 +427,7 @@ void MasterService::CompleteKvcs(const UUID& client,
         lock.unlock();
         m->AddReplicas(std::move(replicas));
         SyncCacheTotalAccounting(*m);
+        k.Track(key, id, m->TotalLength());
         PublishKvStored(key, *m, m->tenant_id);
         return;
     }
@@ -400,16 +484,23 @@ tl::expected<KvcsReply, ErrorCode> MasterService::ExchangeKvcsTasks(
                 it->second.state.deadline_ms > KvcsManager::Now() + 1000;
             if (valid) {
                 const auto& task = it->second.task;
-                auto* memory =
-                    a.Exists() ? a.Get().GetReplicaByID(task.source) : nullptr;
+                auto* memory = a.Exists() ? a.Get().GetReplicaByID(
+                                                task.action == KvcsAction::Write
+                                                    ? task.source
+                                                    : task.target)
+                                          : nullptr;
                 valid =
                     memory && memory->is_memory_replica() &&
                     !memory->has_invalid_mem_handle() &&
-                    memory->is_completed() &&
+                    (task.action == KvcsAction::Write
+                         ? memory->is_completed()
+                         : memory->is_processing()) &&
                     memory->get_descriptor()
                             .get_memory_descriptor()
                             .buffer_descriptor.buffer_address_ == task.address;
             }
+            if (valid && it->second.task.action == KvcsAction::Promote)
+                it->second.copying = true;
             reply.results.push_back(valid ? ErrorCode::OK
                                           : ErrorCode::INVALID_WRITE);
         }
@@ -444,7 +535,9 @@ tl::expected<KvcsReply, ErrorCode> MasterService::ExchangeKvcsTasks(
     }
     for (const auto& hit : request.reads) {
         if (!k.Current(hit.fence)) continue;
-        if (hit.status == ErrorCode::OBJECT_NOT_FOUND) {
+        if (hit.status == ErrorCode::OK)
+            PromoteKvcs(hit);
+        else if (hit.status == ErrorCode::OBJECT_NOT_FOUND) {
             auto evicted =
                 EvictDiskReplicaIfCurrent(client, hit.key, TenantId::Default(),
                                           ReplicaType::DFS, hit.fence.id);
@@ -514,12 +607,15 @@ void MasterService::RefreshKvcsDfsUsage() {
         }
         if (now >= k.last_report_ + 30000) {
             k.last_report_ = now;
-            LOG(INFO) << "action=kvcs_tiering, pending_bytes=" << k.bytes_
+            LOG(INFO) << "action=kvcs_tiering, indexed=" << k.entries_.size()
+                      << ", pending_bytes=" << k.bytes_
                       << ", oldest_ms=" << now - oldest
                       << ", pending_deletes=" << k.pending_deletes_
                       << ", deleting_bytes=" << k.deleting_
                       << ", skipped=" << k.skipped_
-                      << ", published=" << k.published_;
+                      << ", published=" << k.published_
+                      << ", promoted=" << k.promoted_
+                      << ", failed_promotions=" << k.failed_promotions_;
         }
     }
     // A disconnected executor can leave another complete replica available.
@@ -570,21 +666,35 @@ void MasterService::RefreshKvcsDfsUsage() {
         k.front_.erase(it);
     }
     for (auto& [client, r] : expired) CompleteKvcs(client, r, true);
-    if (!dfs_kvcs_capacity_provider_) return;
-
-    auto capacity = dfs_kvcs_capacity_provider_->GetCapacity();
-    if (capacity) {
-        {
-            std::lock_guard lock(dfs_kvcs_usage_mutex_);
-            dfs_kvcs_usage_ = *capacity;
+    auto cold = k.Refresh();
+    for (bool fallback : {false, true}) {
+        if (fallback && !allow_evict_soft_pinned_objects_) break;
+        for (const auto& [key, id] : cold) {
+            {
+                std::lock_guard lock(k.mutex_);
+                if (k.usage_.used_bytes <=
+                    k.usage_.capacity_bytes * k.low_ + k.deleting_)
+                    return;
+            }
+            std::shared_lock shared(master_state_mutex_);
+            MetadataAccessorRW a(
+                this, MakeObjectIdentityForRequest(key, TenantId::Default()));
+            if (!a.Exists() || a.InProcessing() || a.HasReplicationTask())
+                continue;
+            auto& m = a.Get();
+            auto now = std::chrono::system_clock::now();
+            if (!m.group_id.empty() || !m.IsLeaseExpired(now) ||
+                m.IsHardPinned() || (!fallback && IsSoftPinActive(m, now)) ||
+                !k.CanEvict(key, id))
+                continue;
+            auto bytes = m.TotalLength();
+            if (RemoveKvcs(key, m, id, true)) {
+                MasterMetricManager::instance().inc_eviction_success(1, bytes);
+                if (!enable_oplog_ && !m.CountReplicas()) a.Erase();
+            } else {
+                MasterMetricManager::instance().inc_eviction_fail();
+            }
         }
-        RunKvcsDfsEviction(*capacity);
-    } else {
-        // Do not let a stale success drive a later watermark decision.
-        std::lock_guard lock(dfs_kvcs_usage_mutex_);
-        dfs_kvcs_usage_ = {};
-        VLOG(1) << "KVCS DFS capacity is unknown: "
-                << toString(capacity.error());
     }
 }
 

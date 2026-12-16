@@ -347,7 +347,7 @@ class KvcsTieringClientTest : public DfsSyncClientTest {
     }
 };
 
-TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestart) {
+TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
     std::string key = "cache", value(4096, 'a');
     std::vector<Slice> slices{{value.data(), value.size()}};
     disk_->blocked = true;
@@ -369,6 +369,16 @@ TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestart) {
     ASSERT_TRUE(writer_->MountSegment(segment_, segment_size_, "tcp"));
     ExpectDfsOnlyValue(key, value);
     ExpectDfsOnlyValue(key, value);
+    ASSERT_TRUE(Eventually([&] {
+        auto q = writer_->Query(key);
+        return q && q->replicas.size() == 2;
+    }));
+    auto query = writer_->Query(key);
+    ASSERT_TRUE(query);
+    std::string output(value.size(), 'x');
+    std::vector<Slice> read{{output.data(), output.size()}};
+    ASSERT_TRUE(writer_->Get(key, *query, read));
+    EXPECT_EQ(output, value);
     EXPECT_EQ(disk_->puts.load(), 1);
     ASSERT_TRUE(writer_->Remove(key, true));
     ASSERT_TRUE(Eventually([&] {

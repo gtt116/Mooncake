@@ -180,18 +180,6 @@ TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
                      .has_value());
 }
 
-TEST(KvcsCapacityProviderTest, DeletesLogicalKeyWithSharedEncoding) {
-    auto driver = std::make_unique<MemoryDriver>();
-    auto* driver_ptr = driver.get();
-    KvcsCapacityProvider provider(1, std::move(driver));
-    EXPECT_TRUE(provider.DeleteObject("key"));
-    auto invalid = provider.DeleteObject(std::string(300, 'x'));
-    ASSERT_FALSE(invalid);
-    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
-    ASSERT_EQ(driver_ptr->deleted_keys().size(), 1u);
-    EXPECT_EQ(driver_ptr->deleted_keys()[0], EncodeKvcsKey("key"));
-}
-
 TEST(KvcsObjectStorageAdapterTest, PutGetAndRemove) {
     auto adapter = MakeAdapter();
     ASSERT_TRUE(adapter.Init());

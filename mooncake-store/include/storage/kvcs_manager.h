@@ -3,6 +3,7 @@
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <unordered_map>
 
@@ -20,6 +21,13 @@ class KvcsManager final {
     explicit KvcsManager(uint64_t view);
     KvcsFence Fence(uint64_t id) const { return {view_, epoch_, id}; }
     bool Current(const KvcsFence& f) const { return f == Fence(f.id); }
+    void ConfigureCapacity(std::unique_ptr<KvcsCapacityProvider> provider,
+                           bool enabled, double high, double low);
+    DfsUsageSnapshot Usage() const;
+    std::vector<std::pair<std::string, uint64_t>> Refresh();
+    void Track(const std::string& key, uint64_t id, uint64_t size);
+    bool Hit(const std::string& key, uint64_t id);
+    bool CanEvict(const std::string& key, uint64_t id) const;
     static uint64_t Now();
     static uint64_t Expiry(uint64_t ttl);
 
@@ -39,8 +47,14 @@ class KvcsManager final {
         uint64_t next = 0;
         uint64_t dispatched = 0;
         unsigned attempts = 0;
+        bool copying = false;
         bool may_have_written = false;
         uint64_t deleting_bytes = 0;
+    };
+    struct Entry {
+        uint64_t id, size;
+        std::list<std::string>::iterator position;
+        std::vector<uint64_t> hits;
     };
     static constexpr size_t kQueueLimit = 4096;
     static constexpr uint64_t kBytesLimit = 512ULL << 20;
@@ -68,8 +82,16 @@ class KvcsManager final {
     std::deque<QueueItem> deletes_;
     uint64_t bytes_ = 0, deleting_ = 0;
     size_t pending_deletes_ = 0;
-    uint64_t skipped_ = 0, published_ = 0;
+    uint64_t skipped_ = 0, published_ = 0, promoted_ = 0,
+             failed_promotions_ = 0;
     uint64_t last_report_ = 0;
+    std::list<std::string> lru_;
+    std::unordered_map<std::string, Entry> entries_;
+    uint64_t threshold_ = 2, window_ms_ = 60000;
+    std::unique_ptr<KvcsCapacityProvider> provider_;
+    bool eviction_ = false;
+    double high_ = 0.9, low_ = 0.7;
+    DfsUsageSnapshot usage_;
 };
 
 }  // namespace mooncake
