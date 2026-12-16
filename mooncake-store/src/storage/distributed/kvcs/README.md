@@ -106,3 +106,9 @@ very unlikely; it is not a correctness guarantee. If KVCS removes a value,
 the explicit Get miss reconciliation above removes the stale Mooncake replica.
 When KVCS provides a way to disable automatic GC, a full provider should fail
 writes and Mooncake can drive deletion through its DFS watermark mechanism.
+
+## HA
+
+Standby replay and snapshots preserve pending KVCS operations, including
+cleanup records with no live replicas. Upgrade standbys before writing
+logs that contain `KVCS_STATE`.

@@ -225,6 +225,35 @@ class OpLogApplierTest : public ::testing::Test {
     std::string cluster_id_;
 };
 
+TEST_F(OpLogApplierTest, KvcsStateRoundTripsAndClearsTombstone) {
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, cluster_id_);
+    auto apply = [&](uint64_t sequence, KvcsState state) {
+        auto bytes = struct_pack::serialize(state);
+        return applier.ApplyOpLogEntry(
+            MakeEntry(sequence, OpType::KVCS_STATE, "cache",
+                      std::string(bytes.begin(), bytes.end())));
+    };
+    ASSERT_TRUE(apply(1, {KvcsAction::Write, 7, 2, 4096, 9000, 5000}));
+    auto image = standby.GetMetadata("default", "cache");
+    ASSERT_TRUE(image);
+    ASSERT_TRUE(image->kvcs);
+    EXPECT_EQ(image->kvcs->pin_ms, 5000u);
+    ASSERT_TRUE(
+        applier.ApplyOpLogEntry(MakeEntry(2, OpType::REMOVE, "cache", "")));
+    ASSERT_TRUE(apply(3, {KvcsAction::Delete, 8, 0, 4096}));
+    image = standby.GetMetadata("default", "cache");
+    ASSERT_TRUE(image);
+    auto restored = struct_pack::deserialize<StandbyObjectMetadata>(
+        struct_pack::serialize(*image));
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->kvcs);
+    EXPECT_EQ(restored->kvcs->operation, 8u);
+    EXPECT_FALSE(restored->HasReplicas());
+    ASSERT_TRUE(apply(4, {}));
+    EXPECT_FALSE(standby.GetMetadata("default", "cache"));
+}
+
 TEST_F(OpLogApplierTest, AppliesWeightMetadataAndRejectsStaleGeneration) {
     auto generation_one = MakeWeightMetadata(1);
     const auto key = MakeWeightRevisionMetadataKey(generation_one.identity);

@@ -10,7 +10,17 @@ bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
                                        const std::string& key,
                                        const StandbyObjectMetadata& metadata) {
     std::lock_guard<std::mutex> lock(mutex_);
-    store_[NormalizeTenantId(tenant_id)][key] = metadata;
+    auto& objects = store_[NormalizeTenantId(tenant_id)];
+    auto& object = objects[key];
+    // Object-only operations (e.g. DRAM eviction) preserve the cleanup intent.
+    auto previous = object.kvcs;
+    object = metadata;
+    if (!object.kvcs)
+        object.kvcs = previous;
+    else if (object.kvcs->action == KvcsAction::None && !object.kvcs->pin_ms) {
+        object.kvcs.reset();
+        if (!object.HasReplicas()) objects.erase(key);
+    }
     return true;
 }
 
@@ -44,7 +54,16 @@ bool StandbyMetadataStore::Remove(const std::string& tenant_id,
                                   const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    if (tenant == store_.end() || tenant->second.erase(key) == 0) {
+    if (tenant == store_.end()) return false;
+    auto it = tenant->second.find(key);
+    if (it != tenant->second.end() && it->second.kvcs &&
+        it->second.kvcs->action != KvcsAction::None) {
+        auto pending = it->second.kvcs;
+        it->second = StandbyObjectMetadata{};
+        it->second.kvcs = pending;
+        return true;
+    }
+    if (tenant->second.erase(key) == 0) {
         return false;
     }
     if (tenant->second.empty()) {

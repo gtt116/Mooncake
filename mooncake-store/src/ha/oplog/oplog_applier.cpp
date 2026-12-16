@@ -84,6 +84,22 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
 
     bool applied = true;
     switch (entry.op_type) {
+        case OpType::KVCS_STATE: {
+            KvcsState state;
+            if (struct_pack::deserialize_to(state, entry.payload) !=
+                    struct_pack::errc::ok ||
+                (state.action != KvcsAction::None &&
+                 state.action != KvcsAction::Write &&
+                 state.action != KvcsAction::Delete))
+                return false;
+            auto image =
+                metadata_store_->GetMetadata(entry.tenant_id, entry.object_key)
+                    .value_or(StandbyObjectMetadata{});
+            image.kvcs = state;
+            applied = metadata_store_->PutMetadata(entry.tenant_id,
+                                                   entry.object_key, image);
+            break;
+        }
         case OpType::PUT_END:
             ApplyPutEnd(entry);
             break;
