@@ -7,6 +7,9 @@
 #include "environ.h"
 #include "environment_variables.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/kvcs/kvcs_driver.h"
+#include "storage/distributed/kvcs/kvcs_capi_driver.h"
+#include "storage/distributed/kvcs/kvcs_efc_target.h"
 
 namespace mooncake {
 namespace {
@@ -15,21 +18,78 @@ int64_t Tick() {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+template <typename Results>
+ErrorCode KvcsStatus(const Results& results) {
+    if (results.size() != 1) return ErrorCode::INTERNAL_ERROR;
+    return results[0] ? ErrorCode::OK : results[0].error();
+}
+ErrorCode Probe(const KvcsTask& task) {
+    auto index = LoadKvcsMountpointIndex();
+    if (!index) return index.error();
+    auto driver = CreateKvcsLowLevelDriver(*index, true);
+    if (!driver) return driver.error();
+    if (auto ready = (*driver)->Init(); !ready) return ready.error();
+    // Separate physical namespace, so cleanup can never touch a user mc1 key.
+    auto key = "mc-probe:" + task.key;
+    uint64_t data = task.fence.id;
+    KvcsIoRequest request{key, {{&data, sizeof(data)}}, sizeof(data)};
+    auto status = KvcsStatus((*driver)->BatchPut({&request, 1}));
+    if (status == ErrorCode::NO_AVAILABLE_HANDLE ||
+        status == ErrorCode::DFS_QUOTA_EXCEEDED) {
+        auto read = KvcsStatus((*driver)->BatchGet({&request, 1}));
+        auto cleanup = KvcsStatus((*driver)->BatchDelete({&key, 1}));
+        if (read != ErrorCode::OK && read != ErrorCode::OBJECT_NOT_FOUND)
+            return read;
+        if (cleanup != ErrorCode::OK && cleanup != ErrorCode::OBJECT_NOT_FOUND)
+            return cleanup;
+        return ErrorCode::OK;
+    }
+    if (status != ErrorCode::OK) return status;
+    data = 0;
+    status = KvcsStatus((*driver)->BatchGet({&request, 1}));
+    auto cleanup = KvcsStatus((*driver)->BatchDelete({&key, 1}));
+    if (status != ErrorCode::OK) return status;
+    return data == task.fence.id ? cleanup : ErrorCode::CHECKSUM_MISMATCH;
+}
 }  // namespace
 KvcsWorker::KvcsWorker(Client& owner)
     : owner_(owner),
       sync_(Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_SYNC_WRITE,
                             false)),
       thread_() {
+    KvcsExchange initial;
+    initial.node = owner_.host_id_;
+    if (auto state = owner_.master_client_.ExchangeKvcsTasks(initial)) {
+        enabled_ = state->mode != KvcsMode::Off;
+        expires_ = Tick() + 2000;
+        isolated_ = state->isolated;
+    }
     thread_ = std::thread(&KvcsWorker::Run, this);
 }
 KvcsWorker::~KvcsWorker() {
     stop_ = true;
     thread_.join();
 }
+bool KvcsWorker::Allowed() const {
+    return !isolated_ && (!enabled_ || Tick() < expires_);
+}
+void KvcsWorker::Record(ErrorCode status) {
+    if (status == ErrorCode::OBJECT_NOT_FOUND ||
+        status == ErrorCode::DFS_QUOTA_EXCEEDED ||
+        status == ErrorCode::INVALID_PARAMS)
+        return;
+    std::lock_guard lock(mutex_);
+    ++pending_.calls;
+    if (status == ErrorCode::RPC_TIMEOUT ||
+        status == ErrorCode::DFS_NETWORK_TIMEOUT ||
+        status == ErrorCode::DFS_SERVICE_UNAVAILABLE ||
+        status == ErrorCode::DFS_STALE_HANDLE || status == ErrorCode::RPC_FAIL)
+        ++pending_.failures;
+}
 void KvcsWorker::Read(const std::string& key, const Replica::Descriptor& desc,
                       ErrorCode status) {
     if (!desc.is_dfs_replica()) return;
+    Record(status);
     if (!desc.kvcs_fence ||
         (status != ErrorCode::OK && status != ErrorCode::OBJECT_NOT_FOUND))
         return;
@@ -122,7 +182,11 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
     };
     for (size_t i = 0; i < tasks.size(); ++i) {
         auto& task = tasks[i];
-        if (task.action == KvcsAction::Delete) {
+        if (task.action == KvcsAction::Probe) {
+            out[i].status = Probe(task);
+        } else if (!Allowed()) {
+            out[i].status = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        } else if (task.action == KvcsAction::Delete) {
             deletes.push_back(task.key);
             delete_ids.push_back(i);
         } else if (task.action == KvcsAction::Recover) {
@@ -172,7 +236,7 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
     if (!reply || reply->results.size() != ready.size()) return;
     for (size_t j = 0; j < ready.size(); ++j) {
         auto i = ready[j];
-        if (reply->results[j] != ErrorCode::OK) continue;
+        if (reply->results[j] != ErrorCode::OK || !Allowed()) continue;
         const auto& task = tasks[i];
         auto* staging = buffers[i].data();
         if (task.action == KvcsAction::Write) {
@@ -216,6 +280,9 @@ void KvcsWorker::Run() {
         }
         if (reply) {
             req = {};
+            enabled_ = reply->mode != KvcsMode::Off;
+            expires_ = Tick() + 2000;
+            isolated_ = reply->isolated;
             std::vector<KvcsCompletion> completed;
             for (auto& t : reply->tasks)
                 completed.push_back({t.key, t.fence, ErrorCode::INTERNAL_ERROR,
@@ -228,6 +295,9 @@ void KvcsWorker::Run() {
                     for (auto& result : completed)
                         result.status = ErrorCode::INTERNAL_ERROR;
                 }
+                for (size_t i = 0; i < completed.size(); ++i)
+                    if (reply->tasks[i].action != KvcsAction::Probe)
+                        Record(completed[i].status);
                 std::lock_guard lock(mutex_);
                 pending_.completed = std::move(completed);
             }

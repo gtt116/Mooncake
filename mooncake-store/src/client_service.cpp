@@ -1818,7 +1818,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         // Submit transfer operation asynchronously
         std::optional<TransferFuture> future;
         if (replica.is_dfs_replica()) {
-            if (!dfs_storage_backend_) {
+            if (!dfs_storage_backend_ ||
+                (kvcs_worker_ && !kvcs_worker_->Allowed())) {
                 LOG(ERROR) << "DFS backend is not initialized";
                 if (auto* dfs_metric = GetDfsMetricPtr()) {
                     dfs_metric->RecordReadErrors(
@@ -3133,7 +3134,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     if (keys.empty()) {
         return {};
     }
-    if (!dfs_storage_backend_) {
+    if (!dfs_storage_backend_ || (kvcs_worker_ && !kvcs_worker_->Allowed())) {
         LOG(ERROR) << "DFS backend is unavailable for synchronous write";
         if (auto* dfs_metric = GetDfsMetricPtr()) {
             dfs_metric->RecordWriteErrors(
@@ -3246,6 +3247,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
         for (size_t i = 0; i < write_results.size(); ++i) {
             results[request_indices[i]] =
                 write_results[i] ? ErrorCode::OK : write_results[i].error();
+            if (kvcs_worker_) kvcs_worker_->Record(results[request_indices[i]]);
             if (write_results[i]) {
                 ++success_keys;
                 success_bytes += request_bytes[i];
@@ -5331,7 +5333,7 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
     if (!replica_descriptor.is_dfs_replica()) {
         return ErrorCode::INVALID_REPLICA;
     }
-    if (!dfs_storage_backend_) {
+    if (!dfs_storage_backend_ || (kvcs_worker_ && !kvcs_worker_->Allowed())) {
         LOG(ERROR) << "DFS backend is not initialized";
         if (auto* dfs_metric = GetDfsMetricPtr()) {
             dfs_metric->RecordReadErrors(
@@ -5444,7 +5446,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
             results[i] = tl::unexpected(ErrorCode::INVALID_REPLICA);
             continue;
         }
-        if (!dfs_storage_backend_) {
+        if (!dfs_storage_backend_ ||
+            (kvcs_worker_ && !kvcs_worker_->Allowed())) {
             LOG(ERROR) << "DFS backend is not initialized";
             results[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             if (auto* dfs_metric = GetDfsMetricPtr()) {

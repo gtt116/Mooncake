@@ -216,6 +216,9 @@ class WrappedMasterService {
 
     tl::expected<std::string, ErrorCode> ServiceReady();
 
+    tl::expected<void, ErrorCode> SetKvcsCircuitBreaker(KvcsMode mode) {
+        return master_service_.SetKvcsCircuitBreaker(mode);
+    }
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
 
     tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>

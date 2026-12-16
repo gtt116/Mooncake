@@ -143,6 +143,7 @@ class DfsSyncClientTest : public ::testing::Test {
                UseKvcs() ? "kvcs-lowlevel" : "posix");
         if (UseKvcs()) {
             SetEnv("MOONCAKE_KVCS_SYNC_WRITE", "false");
+            SetEnv("MOONCAKE_KVCS_CIRCUIT_BREAKER", "off");
         }
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_SHARD_COUNT", "2");

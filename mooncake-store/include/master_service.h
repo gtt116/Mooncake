@@ -119,6 +119,7 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    tl::expected<void, ErrorCode> SetKvcsCircuitBreaker(KvcsMode mode);
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {

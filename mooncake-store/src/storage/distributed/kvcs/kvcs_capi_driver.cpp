@@ -34,6 +34,7 @@ struct Config {
     int set_workers = 1;
     int simple_workers = 1;
     uint64_t operation_timeout_ms = 30000;
+    int64_t probe_deadline_ns = 0;
 };
 
 tl::expected<Config, ErrorCode> ReadConfig() {
@@ -202,7 +203,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         if (!client_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         std::vector<kvcs_mountpoint_stat_t> native(KVCS_MOUNTPOINT_MAX);
         int count = 0;
-        const auto deadline = DeadlineNs(config_.operation_timeout_ms);
+        const auto deadline = (config_.probe_deadline_ns
+                                   ? config_.probe_deadline_ns
+                                   : DeadlineNs(config_.operation_timeout_ms));
         auto stat = [&] {
             return kvcs_ll_mp_stat(client_, native.data(),
                                    static_cast<int>(native.size()), &count,
@@ -256,7 +259,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 names[i] = keys[indices[begin + i]].logical_key.c_str();
             const int rc = kvcs_ll_batch_query(
                 client_, names.data(), count, native.data(), count,
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
             if (rc != count) {
                 auto error = rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
                 SetBatchError(results, indices, begin, count, error);
@@ -316,7 +322,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             const int call = kvcs_ll_batch_put(
                 client_, items.data(), static_cast<int>(count), native.data(),
                 static_cast<int>(count),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
@@ -363,7 +372,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             const int call = kvcs_ll_batch_get_into(
                 client_, items.data(), static_cast<int>(count), buffers.data(),
                 capacities.data(), statuses.data(), lengths.data(),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
@@ -415,7 +427,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             const int call = kvcs_ll_batch_delete(
                 client_, pointers.data(), static_cast<int>(count),
                 statuses.data(), static_cast<int>(count),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
@@ -459,13 +474,15 @@ class KvcsLowLevelDriver final : public KvcsDriver {
 }  // namespace
 
 tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
-    uint32_t mountpoint_index) {
+    uint32_t mountpoint_index, bool probe) {
 #ifdef MOONCAKE_HAVE_KVCS_SDK
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
+    if (probe) config->probe_deadline_ns = DeadlineNs(1000);
     return std::unique_ptr<KvcsDriver>(
         std::make_unique<KvcsLowLevelDriver>(*config, mountpoint_index));
 #else
+    (void)probe;
     (void)mountpoint_index;
     return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
 #endif

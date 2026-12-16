@@ -13,7 +13,9 @@ class KvcsWorker final {
    public:
     explicit KvcsWorker(Client& owner);
     ~KvcsWorker();
+    bool Allowed() const;
     bool Sync() const { return sync_; }
+    void Record(ErrorCode status);
     void RememberSession(const std::string& key, const KvcsFence& fence);
     std::vector<tl::expected<void, ErrorCode>> FinishSessions(
         const std::vector<std::string>& keys, bool revoke);
@@ -30,7 +32,8 @@ class KvcsWorker final {
     std::mutex mutex_;
     KvcsExchange pending_;
     std::unordered_map<std::string, KvcsFence> sessions_;
-    std::atomic<bool> stop_{false};
+    std::atomic<bool> stop_{false}, isolated_{true}, enabled_{true};
+    std::atomic<int64_t> expires_{0};
     std::thread thread_;
 };
 }  // namespace mooncake

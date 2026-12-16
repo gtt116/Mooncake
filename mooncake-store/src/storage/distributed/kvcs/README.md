@@ -36,6 +36,7 @@ object to DRAM while keeping DFS.
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client |
 | `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master, zero disables promotion |
 | `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master |
+| `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | Master, also accepts `auto` and `force_open` |
 | `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` | SDK |
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB | SDK |
 | `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes | SDK, after encoding |
@@ -45,11 +46,17 @@ object to DRAM while keeping DFS.
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 1 | SDK |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 | SDK |
 
+Use `PUT /api/v1/kvcs/circuit_breaker?mode=force_open` on the active Master
+to isolate KVCS. Use `mode=auto` for probe-based recovery or `mode=off` to
+disable the breaker. The override is process-local. Keep startup settings
+consistent across HA members. Isolation hides DFS replicas and pauses physical
+deletion. Memory stays available. Synchronous DFS writes fail during isolation.
+
 ## HA
 
 Upgrade all Masters and clients together before enabling the backend. OpLog
 batches containing a replica image and a KVCS operation require room for at
 least two entries. A standby restores pending writes, deletes and absolute
-DFS pin deadlines. Worker assignments and heat are transient.
+DFS pin deadlines. Worker assignments, heat and probe counters are transient.
 An ambiguous write timeout leaves a cleanup record for investigation because
 a late write can still recreate the object.

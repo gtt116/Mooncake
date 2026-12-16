@@ -25,6 +25,13 @@ bool TimedOut(ErrorCode result) {
 }
 }  // namespace
 
+tl::expected<void, ErrorCode> MasterService::SetKvcsCircuitBreaker(
+    KvcsMode mode) {
+    if (!kvcs_) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    kvcs_->SetMode(mode);
+    return {};
+}
+
 MasterService::KvcsSequence MasterService::PersistKvcs(
     const std::string& key, const KvcsState& state,
     std::optional<OpLogEntry> image, DurableFinalizeCallback callback) {
@@ -76,6 +83,8 @@ MasterService::KvcsSequence MasterService::BeginKvcs(
         KvcsManager::Expiry(kTaskTtlMs)};
     uint64_t seq = 0;
     if (front.sync) {
+        if (k.Isolated())
+            return tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
         auto dfs = std::ranges::find_if(
             descriptors, [](auto& r) { return r.is_dfs_replica(); });
         if (dfs == descriptors.end())
@@ -105,7 +114,7 @@ MasterService::KvcsSequence MasterService::CommitKvcs(
     if (it == k.front_.end()) return tl::unexpected(ErrorCode::INVALID_WRITE);
     auto front = it->second;
     if (front.expires <= KvcsManager::Now() ||
-        (front.sync && !k.Current(front.fence)))
+        (front.sync && (!k.Current(front.fence) || k.Isolated())))
         return tl::unexpected(ErrorCode::INVALID_WRITE);
     auto* dfs = metadata.GetFirstReplica([](const Replica& r) {
         return r.is_dfs_replica() && r.is_completed();
@@ -279,7 +288,7 @@ MasterService::KvcsSequence MasterService::RemoveKvcs(
     auto* dfs = m.GetFirstReplica([](const Replica& r) {
         return r.is_dfs_replica() && r.is_completed();
     });
-    if (id && (!dfs || dfs->id() != *id || dfs->get_refcnt()))
+    if (id && (!dfs || dfs->id() != *id || dfs->get_refcnt() || k.Isolated()))
         return tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     auto it = k.work_.find(key);
     bool writing =
@@ -346,7 +355,7 @@ void MasterService::CompleteKvcs(const UUID& client,
         w.task.source != result.source || w.task.target != result.target ||
         (!expired && !w.dispatched))
         return;
-    const bool current = k.Current(w.task.fence);
+    const bool current = k.Current(w.task.fence) && !k.Isolated();
     const bool success = current && !expired && result.status == ErrorCode::OK;
     w.may_have_written |= result.may_have_written;
     if (w.state.action == KvcsAction::Delete) {
@@ -491,6 +500,7 @@ tl::expected<KvcsReply, ErrorCode> MasterService::ExchangeKvcsTasks(
                 it->second.dispatched && it->second.task.fence == f.fence &&
                 it->second.task.target == f.target &&
                 it->second.task.source == f.source && k.Current(f.fence) &&
+                !k.Isolated() &&
                 it->second.state.deadline_ms > KvcsManager::Now() + 1000;
             if (valid) {
                 const auto& task = it->second.task;
@@ -534,17 +544,20 @@ tl::expected<KvcsReply, ErrorCode> MasterService::ExchangeKvcsTasks(
         poll.last = KvcsManager::Now();
         auto& last = poll.serial;
         if (request.serial <= last) {
+            reply.mode = k.mode_;
             reply.view = k.view_;
             reply.epoch = k.epoch_;
+            reply.isolated = k.Isolated();
             return reply;
         }
         last = request.serial;
     }
     for (const auto& result : request.completed) {
+        if (!result.target && !result.source) k.ProbeResult(client, result);
         CompleteKvcs(client, result);
     }
     for (const auto& hit : request.reads) {
-        if (!k.Current(hit.fence)) continue;
+        if (!k.Current(hit.fence) || k.Isolated()) continue;
         if (hit.status == ErrorCode::OK)
             PromoteKvcs(hit);
         else if (hit.status == ErrorCode::OBJECT_NOT_FOUND) {
@@ -569,6 +582,7 @@ tl::expected<KvcsReply, ErrorCode> MasterService::ExchangeKvcsTasks(
     {
         std::lock_guard lock(k.mutex_);
         std::erase_if(reply.tasks, [&](const KvcsTask& task) {
+            if (task.action == KvcsAction::Probe) return task.fence != k.probe_;
             auto it = k.work_.find(task.key);
             return it == k.work_.end() || !k.Current(task.fence) ||
                    it->second.task.fence != task.fence;
@@ -602,14 +616,15 @@ void MasterService::RefreshKvcsDfsUsage() {
                 continue;
             }
             if (w.task.action == KvcsAction::Write && !w.dispatched &&
-                now < w.state.deadline_ms && k.Current(w.task.fence)) {
+                now < w.state.deadline_ms && k.Current(w.task.fence) &&
+                !k.Isolated()) {
                 auto poll = k.serials_.find(w.worker);
                 if (poll == k.serials_.end() || poll->second.last + 5000 < now)
                     unassigned.emplace_back(key, w.task.fence);
             }
             if (now >= w.state.deadline_ms ||
                 (w.task.action != KvcsAction::Recover &&
-                 !k.Current(w.task.fence)))
+                 (!k.Current(w.task.fence) || k.Isolated())))
                 expired.emplace_back(
                     w.worker,
                     KvcsCompletion{key, w.task.fence, ErrorCode::RPC_TIMEOUT,
@@ -625,7 +640,8 @@ void MasterService::RefreshKvcsDfsUsage() {
                       << ", skipped=" << k.skipped_
                       << ", published=" << k.published_
                       << ", promoted=" << k.promoted_
-                      << ", failed_promotions=" << k.failed_promotions_;
+                      << ", failed_promotions=" << k.failed_promotions_
+                      << ", isolated=" << k.Isolated();
         }
     }
     // A disconnected executor can leave another complete replica available.

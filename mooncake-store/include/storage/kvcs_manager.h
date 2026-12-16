@@ -18,8 +18,10 @@ class MasterService;
 // names the executor of this attempt; a committed DFS replica has no owner.
 class KvcsManager final {
    public:
-    explicit KvcsManager(uint64_t view);
-    KvcsFence Fence(uint64_t id) const { return {view_, epoch_, id}; }
+    explicit KvcsManager(uint64_t view, bool recovering);
+    bool Isolated() const { return isolated_.load(); }
+    void SetMode(KvcsMode mode);
+    KvcsFence Fence(uint64_t id) const { return {view_, epoch_.load(), id}; }
     bool Current(const KvcsFence& f) const { return f == Fence(f.id); }
     void ConfigureCapacity(std::unique_ptr<KvcsCapacityProvider> provider,
                            bool enabled, double high, double low);
@@ -58,6 +60,10 @@ class KvcsManager final {
         std::list<std::string>::iterator position;
         std::vector<uint64_t> hits;
     };
+    struct Node {
+        uint64_t last = 0, start = 0, until = 0;
+        uint64_t calls = 0, failures = 0;
+    };
     static constexpr size_t kQueueLimit = 4096;
     static constexpr uint64_t kBytesLimit = 512ULL << 20;
     bool Room(uint64_t size) const;
@@ -68,11 +74,21 @@ class KvcsManager final {
     void Queue(Work& work);
     void PruneQueues();
     void Poll(const UUID& client, const KvcsExchange& req, KvcsReply& reply);
+    void Transition(bool open, uint64_t now);
+    void ProbeResult(const UUID& client, const KvcsCompletion& result);
     uint64_t Next() { return ++counter_; }
     mutable std::mutex mutex_;
     const uint64_t view_;
-    const uint64_t epoch_ = 1;
+    std::atomic<uint64_t> epoch_{1};
+    std::atomic<bool> isolated_{false};
     std::atomic<uint64_t> counter_{0};
+    KvcsMode mode_ = KvcsMode::Off;
+    uint64_t probe_at_ = 0;
+    KvcsFence probe_{};
+    UUID probe_client_{};
+    std::string probe_node_;
+    unsigned passes_ = 0;
+    std::unordered_map<std::string, Node> nodes_;
     struct PollState {
         uint64_t serial = 0, last = 0;
     };

@@ -814,7 +814,8 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         auto target = LoadKvcsMountpointIndex();
         if (!target)
             throw std::invalid_argument("Invalid KVCS mountpoint index");
-        kvcs_ = std::make_unique<KvcsManager>(view_version_);
+        kvcs_ = std::make_unique<KvcsManager>(
+            view_version_, enable_oplog_ && view_version_ > 0);
         dfs_kvcs_capacity_check_interval_ = dfs_config.eviction_check_interval;
         auto provider = CreateKvcsCapacityProvider(*target);
         if (!provider) {
@@ -4615,7 +4616,8 @@ std::vector<Replica::Descriptor> MasterService::GetReadableReplicaDescriptors(
 }
 
 bool MasterService::IsReplicaReadable(const Replica& replica) const {
-    return replica.is_completed() && replica.is_available() &&
+    return !(kvcs_ && replica.is_dfs_replica() && kvcs_->Isolated()) &&
+           replica.is_completed() && replica.is_available() &&
            !IsAwaitingRemount(replica);
 }
 
@@ -5348,6 +5350,8 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
     }
 
+    if (kvcs_ && config.dfs_replica_num && kvcs_->Isolated())
+        return tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     uint64_t sequence = 0;
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
@@ -5379,6 +5383,28 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 if ((config.dfs_replica_num && !has_k) ||
                     accessor.InProcessing())
                     return tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+                if (has_k && kvcs_->Isolated() &&
+                    !HasReadableReplica(metadata)) {
+                    if (!config.replica_num)
+                        return tl::unexpected(
+                            ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                    if (auto grown = accessor.Grow(SaturatingMultiply(
+                            slice_length, config.replica_num));
+                        !grown)
+                        return tl::unexpected(grown.error());
+                    auto memory = AllocateReplicas(key, slice_length, config,
+                                                   plan->writer_host_id);
+                    if (!memory) return tl::unexpected(memory.error());
+                    std::vector<Replica::Descriptor> out;
+                    for (auto& r : *memory) out.push_back(r.get_descriptor());
+                    auto started = BeginKvcs(key, config, out);
+                    if (!started) return tl::unexpected(started.error());
+                    metadata.AddReplicas(std::move(*memory));
+                    metadata.client_id = client_id;
+                    metadata.put_start_time = now;
+                    accessor.GetState().is_processing = true;
+                    return out;
+                }
             }
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
@@ -5476,7 +5502,7 @@ tl::expected<void, ErrorCode> MasterService::CommitPutEnd(
             auto& f = it->second;
             if ((!fence && f.fenced) || (fence && *fence != f.fence) ||
                 !metadata.GetReplicaByID(f.fence.id) ||
-                (f.sync && (!kvcs_->Current(f.fence) ||
+                (f.sync && (kvcs_->Isolated() || !kvcs_->Current(f.fence) ||
                             (replica_type != ReplicaType::ALL &&
                              replica_type != ReplicaType::DFS))))
                 return tl::unexpected(ErrorCode::INVALID_WRITE);
