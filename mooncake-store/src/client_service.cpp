@@ -498,6 +498,28 @@ Client::Client(const std::string& local_hostname,
 
 Client::~Client() {
     StopKvcsWorker();
+    // Stop advertising memory before draining workers. Readers that already
+    // got its address can still use the registered buffer during shutdown.
+    std::vector<Segment> gracefully_unmounting_segments_copy;
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+        decltype(mounted_segments_) segments;
+        {
+            std::lock_guard lock(mounted_segments_mutex_);
+            segments.swap(mounted_segments_);
+        }
+        for (const auto& [id, segment] : segments) {
+            auto result = master_client_.UnmountSegment(id);
+            if (result) {
+                gracefully_unmounting_segments_copy.push_back(segment);
+            } else {
+                // Retry through the regular unmount path after the drain.
+                LOG(WARNING)
+                    << "KVCS segment unmount failed: " << result.error();
+                std::lock_guard lock(mounted_segments_mutex_);
+                mounted_segments_.emplace(id, segment);
+            }
+        }
+    }
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -525,7 +547,6 @@ Client::~Client() {
 
     // Make copies to avoid modifying while iterating
     std::vector<Segment> mounted_segments_copy;
-    std::vector<Segment> gracefully_unmounting_segments_copy;
     std::vector<std::pair<UUID, std::function<void(const UUID&)>>>
         graceful_cleanup_callbacks;
     {
@@ -556,7 +577,7 @@ Client::~Client() {
         }
     }
 
-    // Unregister gracefully unmounting segments: master already has timer
+    // These segments have already been unpublished or scheduled for removal.
     for (auto& segment : gracefully_unmounting_segments_copy) {
         int rc = transfer_engine_->unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));

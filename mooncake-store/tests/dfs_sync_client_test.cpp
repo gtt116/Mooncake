@@ -502,7 +502,24 @@ TEST_F(KvcsTieringClientTest, CloseUnmountsMemoryWhileStoreIsAlive) {
     ASSERT_TRUE(before);
     ASSERT_EQ(before->replicas.size(), 2u);
 
-    ASSERT_EQ(store.tearDownAll(), 0);
+    auto close =
+        std::async(std::launch::async, [&] { return store.tearDownAll(); });
+    ASSERT_TRUE(Eventually([&] {
+        auto current = writer_->Query("closing");
+        return current && current->replicas.size() == 1 &&
+               current->replicas.front().is_dfs_replica();
+    }));
+    // A reader can receive the old address just before the unmount RPC.
+    auto mem =
+        std::find_if(before->replicas.begin(), before->replicas.end(),
+                     [](const auto& r) { return r.is_memory_replica(); });
+    ASSERT_NE(mem, before->replicas.end());
+    QueryResult held({*mem}, before->lease_timeout, before->object_checksum);
+    std::string output(value.size(), ' ');
+    std::vector<Slice> read{{output.data(), output.size()}};
+    EXPECT_TRUE(writer_->Get("closing", held, read));
+    EXPECT_TRUE(output == value);
+    ASSERT_EQ(close.get(), 0);
     ExpectDfsOnlyValue("closing", value);
 }
 
