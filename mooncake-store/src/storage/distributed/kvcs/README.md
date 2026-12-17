@@ -34,6 +34,9 @@ object to DRAM while keeping DFS.
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | All processes, one unsigned 32-bit index |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client |
+| `MOONCAKE_KVCS_MAX_PENDING_TASKS` | 16384 | Master, queued and dispatched offloads and promotions |
+| `MOONCAKE_KVCS_MAX_PENDING_BYTES` | 2147483648 (2 GiB) | Master, total pending bytes. Client, byte credit per poll |
+| `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | 32 | Master, tasks returned by one poll |
 | `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master, zero disables promotion |
 | `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master |
 | `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | Master, also accepts `auto` and `force_open` |
@@ -41,10 +44,29 @@ object to DRAM while keeping DFS.
 | `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB | SDK |
 | `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes | SDK, after encoding |
 | `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 | SDK |
+| `MOONCAKE_KVCS_READ_WINDOW` | 8 | Client, concurrent GET sub-batches per read (0–256, 0 or 1 runs serially) |
+| `MOONCAKE_KVCS_WRITE_WINDOW` | 8 | Client, concurrent PUT sub-batches per write (0–256, 0 or 1 runs serially) |
 | `MOONCAKE_KVCS_GET_WORKERS` | 1 | SDK |
 | `MOONCAKE_KVCS_SET_WORKERS` | 1 | SDK |
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 1 | SDK |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 | SDK |
+
+The three task limits accept positive decimal uint64 values at startup.
+Zero and invalid environment values warn and use the default. On the Master,
+positive `--kvcs_max_pending_tasks`, `--kvcs_max_pending_bytes` and
+`--kvcs_max_tasks_per_batch` flags override the corresponding variables.
+Each process reads its own byte limit. Set client credit high enough for the
+largest object. Increasing the Master limits can keep more source memory
+pinned during bursts. To restore the old limits, use 4096 tasks and 536870912
+bytes on the Master and 536870912 bytes on the client.
+
+The read and write windows overlap SDK calls, each with up to
+`MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` keys. A free slot immediately takes the next
+sub-batch. Calls within one `BatchGet` or `BatchPut` share a timeout, including
+queue time. A single sub-batch and reads with overlapping destinations run
+inline. Only keys confirmed missing by the pre-write query enter the write
+window. Each driver uses separate read and write pools. The SDK worker counts
+are independent of both windows.
 
 Use `PUT /api/v1/kvcs/circuit_breaker?mode=force_open` on the active Master
 to isolate KVCS. Use `mode=auto` for probe-based recovery or `mode=off` to

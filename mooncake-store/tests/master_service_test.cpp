@@ -6,6 +6,7 @@
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <ylt/struct_json/json_reader.h>
@@ -318,6 +319,75 @@ TEST_F(MasterServiceTest, KvcsAsyncWriteFencesStaleWorkerAndPreservesMemory) {
         {key, *dfs.kvcs_fence, ErrorCode::OBJECT_NOT_FOUND});
     ASSERT_TRUE(service.ExchangeKvcsTasks(client, request));
     EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+}
+
+TEST_F(MasterServiceTest, KvcsLimitsIncludeDispatchedTasksUntilCompletion) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    ScopedEnvVar bytes("MOONCAKE_KVCS_MAX_PENDING_BYTES", "192");
+    ScopedEnvVar tasks("MOONCAKE_KVCS_MAX_PENDING_TASKS", "2");
+    ScopedEnvVar batch("MOONCAKE_KVCS_MAX_TASKS_PER_BATCH", "1");
+    MasterService service;
+    auto client = PrepareSimpleSegment(service).client_id;
+    PutCompletedObject(service, client, "first", {}, 128);
+    PutCompletedObject(service, client, "over-bytes", {}, 65);
+    PutCompletedObject(service, client, "second", {}, 32);
+    KvcsExchange poll;
+    poll.credit = 1024;
+    auto first = service.ExchangeKvcsTasks(client, poll);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->tasks.size(), 1u);
+    auto task = first->tasks.front();
+    EXPECT_EQ(task.key, "first");
+    PutCompletedObject(service, client, "over-count", {}, 16);
+    auto second = service.ExchangeKvcsTasks(client, poll);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->tasks.size(), 1u);
+    EXPECT_EQ(second->tasks.front().key, "second");
+    poll.completed.push_back(
+        {task.key, task.fence, ErrorCode::OK, task.source, task.target});
+    ASSERT_TRUE(service.ExchangeKvcsTasks(client, poll)->tasks.empty());
+    poll.completed.clear();
+    PutCompletedObject(service, client, "reuse", {}, 160);
+    auto next = service.ExchangeKvcsTasks(client, poll);
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->tasks.size(), 1u);
+    EXPECT_EQ(next->tasks.front().key, "reuse");
+}
+
+TEST_F(MasterServiceTest, KvcsDefaultQueueExceeds512MiB) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    ScopedEnvVar bytes("MOONCAKE_KVCS_MAX_PENDING_BYTES");
+    ScopedEnvVar tasks("MOONCAKE_KVCS_MAX_PENDING_TASKS");
+    ScopedEnvVar batch("MOONCAKE_KVCS_MAX_TASKS_PER_BATCH");
+    MasterService service;
+    auto client =
+        PrepareSimpleSegment(service, "pool", kDefaultSegmentBase, 1ULL << 30)
+            .client_id;
+    for (int i = 0; i < 57; ++i)
+        PutCompletedObject(service, client, std::to_string(i), {}, 9 << 20);
+    KvcsExchange poll;
+    poll.credit = 1ULL << 30;
+    ASSERT_EQ(service.ExchangeKvcsTasks(client, poll)->tasks.size(), 32u);
+    EXPECT_EQ(service.ExchangeKvcsTasks(client, poll)->tasks.size(), 25u);
+}
+
+TEST_F(MasterServiceTest, KvcsFlagsOverrideEnvironmentAndAllowLargerBatches) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    ScopedEnvVar bytes("MOONCAKE_KVCS_MAX_PENDING_BYTES", "1");
+    ScopedEnvVar tasks("MOONCAKE_KVCS_MAX_PENDING_TASKS", "1");
+    ScopedEnvVar batch("MOONCAKE_KVCS_MAX_TASKS_PER_BATCH", "1");
+    gflags::FlagSaver restore;
+    gflags::SetCommandLineOption("kvcs_max_pending_bytes", "4294967296");
+    gflags::SetCommandLineOption("kvcs_max_pending_tasks", "34");
+    gflags::SetCommandLineOption("kvcs_max_tasks_per_batch", "33");
+    MasterService service;
+    auto client = PrepareSimpleSegment(service).client_id;
+    for (int i = 0; i < 35; ++i)
+        PutCompletedObject(service, client, std::to_string(i), {});
+    KvcsExchange poll;
+    poll.credit = 1 << 20;
+    ASSERT_EQ(service.ExchangeKvcsTasks(client, poll)->tasks.size(), 33u);
+    EXPECT_EQ(service.ExchangeKvcsTasks(client, poll)->tasks.size(), 1u);
 }
 
 TEST_F(MasterServiceTest, KvcsPromotesOnlyOnConfirmedReadsAndKeepsDfs) {

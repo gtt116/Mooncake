@@ -6,7 +6,20 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
+
+#include "kvcs_limits.h"
+
+DEFINE_uint64(kvcs_max_pending_tasks, 0,
+              "KVCS pending tasks (0 uses MOONCAKE_KVCS_MAX_PENDING_TASKS, "
+              "default 16384)");
+DEFINE_uint64(kvcs_max_pending_bytes, 0,
+              "KVCS pending bytes (0 uses MOONCAKE_KVCS_MAX_PENDING_BYTES, "
+              "default 2 GiB)");
+DEFINE_uint64(kvcs_max_tasks_per_batch, 0,
+              "KVCS tasks per poll (0 uses MOONCAKE_KVCS_MAX_TASKS_PER_BATCH, "
+              "default 32)");
 
 namespace mooncake {
 namespace {
@@ -29,7 +42,15 @@ uint64_t KvcsManager::Expiry(uint64_t ttl) {
     const auto now = Now();
     return ttl ? now + std::min(ttl, UINT64_MAX - now) : 0;
 }
-KvcsManager::KvcsManager(uint64_t view, bool recovering) : view_(view) {
+KvcsManager::KvcsManager(uint64_t view, bool recovering)
+    : view_(view),
+      max_pending_tasks_(
+          KvcsLimit(KvcsEnvironmentVariables::MOONCAKE_KVCS_MAX_PENDING_TASKS,
+                    16384, FLAGS_kvcs_max_pending_tasks)),
+      max_pending_bytes_(KvcsPendingBytesLimit(FLAGS_kvcs_max_pending_bytes)),
+      max_tasks_per_batch_(
+          KvcsLimit(KvcsEnvironmentVariables::MOONCAKE_KVCS_MAX_TASKS_PER_BATCH,
+                    32, FLAGS_kvcs_max_tasks_per_batch)) {
     threshold_ = Setting("MOONCAKE_KVCS_PROMOTION_THRESHOLD", 2);
     window_ms_ = Setting("MOONCAKE_KVCS_PROMOTION_WINDOW_SEC", 60) * 1000;
     auto* setting = std::getenv("MOONCAKE_KVCS_CIRCUIT_BREAKER");
@@ -103,8 +124,9 @@ bool KvcsManager::CanEvict(const std::string& key, uint64_t id,
            (fallback || it->second.pin_until <= Now());
 }
 bool KvcsManager::Room(uint64_t size) const {
-    return !Isolated() && work_.size() - pending_deletes_ < kQueueLimit &&
-           bytes_ <= kBytesLimit && size <= kBytesLimit - bytes_;
+    return !Isolated() &&
+           work_.size() - pending_deletes_ < max_pending_tasks_ &&
+           bytes_ <= max_pending_bytes_ && size <= max_pending_bytes_ - bytes_;
 }
 void KvcsManager::SetCleanup(const std::string& key, const KvcsState& state,
                              uint64_t sequence) {
@@ -274,7 +296,7 @@ void KvcsManager::Poll(const UUID& client, const KvcsExchange& req,
     uint64_t credit = req.credit;
     auto take = [&](auto& queue) {
         auto n = queue.size();
-        while (n-- && reply.tasks.size() < 32) {
+        while (n-- && reply.tasks.size() < max_tasks_per_batch_) {
             auto item = std::move(queue.front());
             queue.pop_front();
             auto it = work_.find(item.first);

@@ -389,6 +389,23 @@ TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
     ASSERT_TRUE(writer_->UnmountSegment(segment_, segment_size_));
 }
 
+TEST_F(KvcsTieringClientTest, WorkerHonorsConfiguredByteCredit) {
+    SetEnv("MOONCAKE_KVCS_MAX_PENDING_BYTES", "4096");
+    provider_->SetDfsStorageBackend(backend_);
+    std::string value(8192, 'a');
+    std::vector<Slice> large{{value.data(), value.size()}};
+    std::vector<Slice> small{{value.data(), 4096}};
+    ASSERT_TRUE(writer_->Put("large", large, ReplicateConfig{}));
+    ASSERT_TRUE(writer_->Put("small", small, ReplicateConfig{}));
+    ASSERT_TRUE(Eventually([&] { return QueryDfsOnly("small").has_value(); }));
+    EXPECT_FALSE(QueryDfsOnly("large"));
+
+    SetEnv("MOONCAKE_KVCS_MAX_PENDING_BYTES", "8192");
+    provider_->SetDfsStorageBackend(backend_);
+    ASSERT_TRUE(Eventually([&] { return QueryDfsOnly("large").has_value(); }));
+    ExpectDfsValue("large", value);
+}
+
 TEST_F(KvcsTieringClientTest, SyncSwitchWaitsForKvcsWithoutExplicitDfs) {
     SetEnv("MOONCAKE_KVCS_SYNC_WRITE", "true");
     writer_->SetDfsStorageBackend(backend_);

@@ -64,8 +64,6 @@ class KvcsManager final {
         uint64_t last = 0, start = 0, until = 0;
         uint64_t calls = 0, failures = 0;
     };
-    static constexpr size_t kQueueLimit = 4096;
-    static constexpr uint64_t kBytesLimit = 512ULL << 20;
     bool Room(uint64_t size) const;
     void Replace(const std::string& key, Work work);
     void SetCleanup(const std::string& key, const KvcsState& state,
@@ -79,6 +77,9 @@ class KvcsManager final {
     uint64_t Next() { return ++counter_; }
     mutable std::mutex mutex_;
     const uint64_t view_;
+    const uint64_t max_pending_tasks_;
+    const uint64_t max_pending_bytes_;
+    const uint64_t max_tasks_per_batch_;
     std::atomic<uint64_t> epoch_{1};
     std::atomic<bool> isolated_{false};
     std::atomic<uint64_t> counter_{0};

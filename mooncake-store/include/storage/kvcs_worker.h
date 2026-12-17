@@ -23,7 +23,7 @@ class KvcsWorker final {
               ErrorCode status);
 
    private:
-    void Run();
+    void Run(uint64_t credit);
     void Execute(const std::vector<KvcsTask>& tasks,
                  std::vector<KvcsCompletion>& results);
     bool Copy(const KvcsTask& task, void* staging, bool publish);

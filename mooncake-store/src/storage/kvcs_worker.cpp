@@ -6,6 +6,7 @@
 #include "device/accelerator_registry.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "kvcs_limits.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
@@ -64,7 +65,7 @@ KvcsWorker::KvcsWorker(Client& owner)
         expires_ = Tick() + 2000;
         isolated_ = state->isolated;
     }
-    thread_ = std::thread(&KvcsWorker::Run, this);
+    thread_ = std::thread(&KvcsWorker::Run, this, KvcsPendingBytesLimit());
 }
 KvcsWorker::~KvcsWorker() {
     stop_ = true;
@@ -252,7 +253,7 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
     if (!writes.empty()) apply(write_ids, backend.BatchWrite(writes));
 }
 
-void KvcsWorker::Run() {
+void KvcsWorker::Run(uint64_t credit) {
     KvcsExchange req;
     uint64_t serial = Tick();
     for (;;) {
@@ -260,7 +261,7 @@ void KvcsWorker::Run() {
             std::lock_guard lock(mutex_);
             std::swap(req, pending_);
             req.node = owner_.host_id_;
-            req.credit = 512ULL << 20;
+            req.credit = credit;
             req.serial = ++serial;
         }
         // Report the last batch on close without accepting more work.

@@ -148,11 +148,20 @@ Master 统一控制 KVCS 读路由和任务调度。**断开 KVCS 时保留已�
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Master 主备和 Client 统一使用一个 `uint32`，通常无需设置。查、写、读、删、探测和容量选行共用。 |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client。开启后等待 K 提交。 |
+| `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | Master。下沉与回迁共用的排队及执行中任务数上限。 |
+| `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648`（2 GiB） | Master 限制上述任务的总字节数。mooncake client 限制单次拉取的字节数。两端独立读取，单次额度应能容纳最大对象。 |
+| `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Master。一次 `ExchangeKvcsTasks` 最多返回的任务数。 |
+| `MOONCAKE_KVCS_READ_WINDOW` | `8` | mooncake client。一次批量读取可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
+| `MOONCAKE_KVCS_WRITE_WINDOW` | `8` | mooncake client。一次批量写入可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
 | `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master。设为 0 关闭回迁。 |
 | `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master。命中统计窗口。 |
 | `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | Master。默认关闭熔断，`auto` 自动隔离和恢复，`force_open` 强制隔离。支持运行时切换，主备使用同一配置。 |
 
-Master 主备和 Client 在 KVCS 初始化时共用同一解析函数。未设置取 0，非法值返回 `INVALID_PARAMS`，KVCS 初始化失败。
+任务总数、总字节数和每批任务数在初始化时读取，环境变量接受十进制正整数（uint64）。零或非法值会告警并使用默认值。Master 的 `--kvcs_max_pending_tasks`、`--kvcs_max_pending_bytes`、`--kvcs_max_tasks_per_batch` 设为正值时优先于对应的环境变量。为减少突发写入时跳过的下沉任务，默认队列从 4,096 个任务、512 MiB 扩大到 16,384 个任务、2 GiB。积压期间可能占用更多源内存。
+
+读写请求按 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` 拆分，任一子批次完成后立即补发。一次 `BatchGet` 或 `BatchPut` 内的子批次共用截止时间，排队时间也计入超时。只有一个子批次或读取目标内存重叠时串行执行。写窗口只作用于写前查询确认缺失的对象。读写窗口各用独立线程池，SDK GET 和 SET worker 数量由各自的配置控制。
+
+Master 主备和 Client 在 KVCS 初始化时共用同一挂载点索引解析函数。未设置取 0，非法值返回 `INVALID_PARAMS`，KVCS 初始化失败。
 
 用单个 `uint32_t` 替代 `KvcsEfcTarget`，移除[挂载点 JSON 和 YAML 解析](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_efc_target.cpp#L12-L45)，保留 EFC socket 配置。[Driver](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L395-L403) 和[容量查询](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capacity_provider.cpp#L21-L38) 均接受 0。目标日志和容量匹配只用索引，移除 `mountpoint_id` 参数。
 
