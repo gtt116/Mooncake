@@ -35,8 +35,8 @@ struct Config {
     int max_keys_per_batch = 8;
     int read_window = 8;
     int write_window = 8;
-    int get_workers = 1;
-    int set_workers = 1;
+    int get_workers = 8;
+    int set_workers = 8;
     int simple_workers = 1;
     uint64_t operation_timeout_ms = 30000;
     int64_t probe_deadline_ns = 0;

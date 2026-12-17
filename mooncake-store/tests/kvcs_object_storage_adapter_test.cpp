@@ -127,7 +127,8 @@ class ScopedEfcEnvironment {
     ScopedEfcEnvironment() {
         for (const char* name :
              {"MOONCAKE_KVCS_MOUNTPOINT_INDEX", "MOONCAKE_KVCS_READ_WINDOW",
-              "MOONCAKE_KVCS_WRITE_WINDOW",
+              "MOONCAKE_KVCS_WRITE_WINDOW", "MOONCAKE_KVCS_GET_WORKERS",
+              "MOONCAKE_KVCS_SET_WORKERS",
               "MOONCAKE_KVCS_MAX_KEYS_PER_BATCH"}) {
             const char* value = std::getenv(name);
             saved_.emplace_back(
@@ -453,6 +454,24 @@ TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
 #endif
 
 #ifdef MOONCAKE_KVCS_TEST_SDK
+TEST(KvcsObjectStorageAdapterTest, OfficialMockWorkerDefaultsAndOverrides) {
+    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    ScopedEfcEnvironment env;
+    auto check = [](const char* workers) {
+        auto driver = CreateKvcsLowLevelDriver(0);
+        ASSERT_TRUE(driver);
+        testing::internal::CaptureStderr();
+        auto result = (*driver)->Init();
+        auto log = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(result);
+        EXPECT_NE(log.find(workers), std::string::npos) << log;
+    };
+    check("get_workers=8 set_workers=8");
+    setenv("MOONCAKE_KVCS_GET_WORKERS", "3", 1);
+    setenv("MOONCAKE_KVCS_SET_WORKERS", "5", 1);
+    check("get_workers=3 set_workers=5");
+}
+
 TEST(KvcsObjectStorageAdapterTest, ValidatesWriteWindowIndependently) {
     ScopedEfcEnvironment env;
     setenv("MOONCAKE_KVCS_READ_WINDOW", "1", 1);

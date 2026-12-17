@@ -153,13 +153,17 @@ Master 统一控制 KVCS 读路由和任务调度。**断开 KVCS 时保留已�
 | `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Master。一次 `ExchangeKvcsTasks` 最多返回的任务数。 |
 | `MOONCAKE_KVCS_READ_WINDOW` | `8` | mooncake client。一次批量读取可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
 | `MOONCAKE_KVCS_WRITE_WINDOW` | `8` | mooncake client。一次批量写入可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
+| `MOONCAKE_KVCS_GET_WORKERS` | `8` | 每个 KVCS SDK 客户端的 GET worker 数，非负整数，0 使用 SDK 默认值。 |
+| `MOONCAKE_KVCS_SET_WORKERS` | `8` | 每个 KVCS SDK 客户端的 SET worker 数，非负整数，0 使用 SDK 默认值。 |
 | `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master。设为 0 关闭回迁。 |
 | `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master。命中统计窗口。 |
 | `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | Master。默认关闭熔断，`auto` 自动隔离和恢复，`force_open` 强制隔离。支持运行时切换，主备使用同一配置。 |
 
 任务总数、总字节数和每批任务数在初始化时读取，环境变量接受十进制正整数（uint64）。零或非法值会告警并使用默认值。Master 的 `--kvcs_max_pending_tasks`、`--kvcs_max_pending_bytes`、`--kvcs_max_tasks_per_batch` 设为正值时优先于对应的环境变量。为减少突发写入时跳过的下沉任务，默认队列从 4,096 个任务、512 MiB 扩大到 16,384 个任务、2 GiB。积压期间可能占用更多源内存。
 
-读写请求按 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` 拆分，任一子批次完成后立即补发。一次 `BatchGet` 或 `BatchPut` 内的子批次共用截止时间，排队时间也计入超时。只有一个子批次或读取目标内存重叠时串行执行。写窗口只作用于写前查询确认缺失的对象。读写窗口各用独立线程池，SDK GET 和 SET worker 数量由各自的配置控制。
+读写请求按 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` 拆分，任一子批次完成后立即补发。一次 `BatchGet` 或 `BatchPut` 内的子批次共用截止时间，排队时间也计入超时。只有一个子批次或读取目标内存重叠时串行执行。写窗口只作用于写前查询确认缺失的对象。
+
+读写窗口各用独立线程池。为让 SDK 并行处理已提交的子批次，GET 和 SET worker 默认数均从 1 增至 8，线程数和共享内存需求随之增加。两项均设为 1 可恢复原来的 worker 数量。
 
 Master 主备和 Client 在 KVCS 初始化时共用同一挂载点索引解析函数。未设置取 0，非法值返回 `INVALID_PARAMS`，KVCS 初始化失败。
 

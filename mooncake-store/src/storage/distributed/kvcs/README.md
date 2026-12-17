@@ -46,8 +46,8 @@ object to DRAM while keeping DFS.
 | `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 | SDK |
 | `MOONCAKE_KVCS_READ_WINDOW` | 8 | Client, concurrent GET sub-batches per read (0–256, 0 or 1 runs serially) |
 | `MOONCAKE_KVCS_WRITE_WINDOW` | 8 | Client, concurrent PUT sub-batches per write (0–256, 0 or 1 runs serially) |
-| `MOONCAKE_KVCS_GET_WORKERS` | 1 | SDK |
-| `MOONCAKE_KVCS_SET_WORKERS` | 1 | SDK |
+| `MOONCAKE_KVCS_GET_WORKERS` | 8 | SDK GET workers per client (non-negative, 0 uses the SDK default) |
+| `MOONCAKE_KVCS_SET_WORKERS` | 8 | SDK SET workers per client (non-negative, 0 uses the SDK default) |
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 1 | SDK |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 | SDK |
 
@@ -66,7 +66,9 @@ sub-batch. Calls within one `BatchGet` or `BatchPut` share a timeout, including
 queue time. A single sub-batch and reads with overlapping destinations run
 inline. Only keys confirmed missing by the pre-write query enter the write
 window. Each driver uses separate read and write pools. The SDK worker counts
-are independent of both windows.
+are independent of both windows. Both counts increased from 1 to 8 so the
+SDK can process concurrent batches. This increases thread and shared memory
+usage. Set both to 1 to restore the previous worker counts.
 
 Use `PUT /api/v1/kvcs/circuit_breaker?mode=force_open` on the active Master
 to isolate KVCS. Use `mode=auto` for probe-based recovery or `mode=off` to
