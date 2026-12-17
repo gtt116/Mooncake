@@ -25,6 +25,11 @@ jobs:
   kvcs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      BUILDX_BUILDER: default
+    defaults:
+      run:
+        working-directory: scripts/ci/kvcs
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,13 +41,22 @@ jobs:
           test -c /dev/loop-control || sudo modprobe loop
           docker pull ubuntu:24.04
           docker tag ubuntu:24.04 local/mooncake-kvcs-ci:base
-          docker compose -f scripts/ci/kvcs/compose.yaml --profile ha pull efc-a kvcs-go etcd
+          docker compose --profile ha pull efc-a kvcs-go etcd
+
+      - name: Install build dependencies and KVCS SDK
+        run: |
+          docker build --target deps --build-arg BASE_IMAGE=local/mooncake-kvcs-ci:base \
+            -t local/mooncake-kvcs-ci:deps -f Dockerfile ../../..
+
+      - name: Build Mooncake and tests
+        run: |
+          docker build --build-arg BUILD_BASE=local/mooncake-kvcs-ci:deps \
+            -t local/mooncake-kvcs-ci:tests -f Dockerfile ../../..
 
       - name: Run all nine KVCS test groups
         env:
-          BASE_IMAGE: local/mooncake-kvcs-ci:base
-          BUILDX_BUILDER: default
-        run: python3 -u scripts/ci/kvcs/test.py
+          KVCS_TEST_IMAGE: local/mooncake-kvcs-ci:tests
+        run: python3 -u test.py
 
       - name: Collect test logs
         if: failure()

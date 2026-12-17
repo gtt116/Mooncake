@@ -537,8 +537,9 @@ def gtest(group, binary, names, full=False):
     print(f"PASS {case} ({len(passed)} tests)", flush=True)
 
 
-def groups():
+def groups(stages):
     def group(number, label):
+        stages.append((f"{number}/9 {label}", time.monotonic()))
         print(f"[{number}/9] {label}", flush=True)
         return partial(gtest, number)
 
@@ -616,19 +617,37 @@ def loops():
     ]
 
 
-def main():
+def prepare_image():
+    if image := os.getenv("KVCS_TEST_IMAGE"):
+        sp.run(["docker", "tag", image, PROJECT + "-mooncake"], check=True)
+        return
     build = [
         "--build-arg=" + var
         for var in ("BASE_IMAGE", "BUILD_BASE", "BUILD_JOBS", "CMAKE_ARGS")
         if var in os.environ
     ]
     sp.run([*COMMAND, "build", *build, "a"], check=True, timeout=3600)
+
+
+def write_summary(stages):
+    if path := os.getenv("GITHUB_STEP_SUMMARY"):
+        ends = [start for _, start in stages[1:]] + [time.monotonic()]
+        with open(path, "a") as out:
+            print("| Dual EFC | Duration |\n| --- | ---: |", file=out)
+            for (label, start), end in zip(stages, ends):
+                print(f"| {label} | {end - start:.1f} s |", file=out)
+
+
+def main():
+    prepare_image()
+    stages = [("Startup and bidirectional cold reads", time.monotonic())]
     try:
         start("kvcs", "a", "b")
         assert len(loops()) == 4
         cold()
-        groups()
+        groups(stages)
     finally:
+        stages.append(("Cleanup", time.monotonic()))
         LOG.flush()
         with (folder / "services.log").open("wb") as logs:
             sp.run([*COMMAND, "logs", "--no-color"], stdout=logs, timeout=60)
@@ -648,6 +667,7 @@ def main():
         compose("--profile", "*", "down", "-v", "--remove-orphans", timeout=120)
         wait(lambda: not loops())
         sp.run(["docker", "image", "rm", PROJECT + "-mooncake"], check=True)
+        write_summary(stages)
 
 
 if __name__ == "__main__":
