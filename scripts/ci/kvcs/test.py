@@ -329,7 +329,7 @@ def cold():
     def registered():
         return {
             base64.b64decode(n["nodeId"])
-            for n in query("node-list")["nodes"]
+            for n in query("node-list").get("nodes", [])
             if n["isPlacementCandidate"]
             and int(n["totalBytes"]) > 0
             and base64.b64decode(n["nodeStatus"]) == b"online"
