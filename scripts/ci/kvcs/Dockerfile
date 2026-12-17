@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/build,sharing=locked \
     set -eu; test "$(pkg-config --modversion kvcs)" = 0.6.0; \
     cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_DEBUG_SYMBOLS=OFF \
       -DWITH_STORE_RUST=OFF -DBUILD_EXAMPLES=OFF -DBUILD_UNIT_TESTS=ON \
-      -DSTORE_USE_ETCD=ON -DUSE_ETCD=ON ${CMAKE_ARGS}; \
+      -DSTORE_USE_ETCD=ON -DUSE_ETCD=ON ${CMAKE_ARGS:-}; \
     cmake --build /build --target build_etcd_wrapper; \
     cp -p /build/mooncake-common/etcd/libetcd_wrapper.h mooncake-common/etcd/; \
     tests="master_service_test master_service_ha_test dfs_sync_client_test kvcs_object_storage_adapter_test distributed_storage_config_test oplog_applier_test client_integration_test master_service_ssd_test"; \
