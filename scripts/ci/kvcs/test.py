@@ -619,7 +619,7 @@ def loops():
 def main():
     build = [
         "--build-arg=" + var
-        for var in ("BUILD_BASE", "BUILD_JOBS", "CMAKE_ARGS")
+        for var in ("BASE_IMAGE", "BUILD_BASE", "BUILD_JOBS", "CMAKE_ARGS")
         if var in os.environ
     ]
     sp.run([*COMMAND, "build", *build, "a"], check=True, timeout=3600)

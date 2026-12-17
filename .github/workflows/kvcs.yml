@@ -1,0 +1,53 @@
+name: KVCS dual EFC
+
+on:
+  push:
+    branches: ['**']
+    paths: &kvcs-paths
+      - .github/workflows/kvcs.yml
+      - scripts/ci/kvcs/**
+      - mooncake-store/**
+      - mooncake-integration/**
+      - mooncake-common/**
+      - mooncake-transfer-engine/**
+      - python/mooncake/**
+      - cmake/**
+      - CMakeLists.txt
+      - dependencies.sh
+  pull_request:
+    paths: *kvcs-paths
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  kvcs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Prepare loop devices and images
+        run: |
+          test -c /dev/loop-control || sudo modprobe loop
+          docker pull ubuntu:24.04
+          docker tag ubuntu:24.04 local/mooncake-kvcs-ci:base
+          docker compose -f scripts/ci/kvcs/compose.yaml --profile ha pull efc-a kvcs-go etcd
+
+      - name: Run all nine KVCS test groups
+        env:
+          BASE_IMAGE: local/mooncake-kvcs-ci:base
+          BUILDX_BUILDER: default
+        run: python3 -u scripts/ci/kvcs/test.py
+
+      - name: Collect test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvcs-logs
+          path: build/mc-kvcs-*/*.log
+          if-no-files-found: ignore

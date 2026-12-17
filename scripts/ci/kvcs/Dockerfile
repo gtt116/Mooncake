@@ -1,9 +1,10 @@
 ARG BUILD_BASE=deps
-FROM ubuntu:24.04 AS deps
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE} AS deps
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /opt/mooncake
 COPY dependencies.sh .
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-dev && bash dependencies.sh -y
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-dev && bash dependencies.sh -y --skip-submodules
 ADD https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/packages/libkvcs_0.6.0_amd64.deb /tmp/libkvcs.deb
 ADD https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/packages/libkvcs-dev_0.6.0_amd64.deb /tmp/libkvcs-dev.deb
 RUN dpkg -i /tmp/libkvcs*.deb
