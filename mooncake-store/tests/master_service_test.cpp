@@ -5,6 +5,7 @@
 #include "rpc_service.h"
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
+#include "storage/kvcs_manager.h"
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -82,6 +83,7 @@ class ScopedEnvVar {
 struct KvcsWatermarkDriverState {
     std::vector<ObjectKey> deleted_keys;
     bool fail_delete{false};
+    bool unknown_capacity{false};
 };
 
 class KvcsWatermarkDriver final : public KvcsDriver {
@@ -94,6 +96,7 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     uint64_t MaxValueSize() const override { return 4 * 1024 * 1024; }
     tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() override {
+        if (state_->unknown_capacity) return std::vector<KvcsMountpointStat>{};
         return std::vector<KvcsMountpointStat>{{.index = 1,
                                                 .id = "target-mp",
                                                 .total_bytes = 100,
@@ -148,7 +151,7 @@ TEST_F(MasterServiceTest, KvcsCapacityWatermarkEvictsOnlyDfsAndQueuesDelete) {
     ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
 
     MasterServiceConfig config;
-    config.default_kv_lease_ttl = 1;
+    config.default_kv_lease_ttl = 0;
     config.default_kv_soft_pin_ttl = 1;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
@@ -172,8 +175,10 @@ TEST_F(MasterServiceTest, KvcsCapacityWatermarkEvictsOnlyDfsAndQueuesDelete) {
                                  TenantId::Default(), 64, replicate));
     ASSERT_TRUE(service.PutEnd(context.client_id, std::string(key),
                                TenantId::Default(), ReplicaType::ALL));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
+    driver_state->unknown_capacity = true;
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_FALSE(service.GetStorageUsageSnapshot().dfs.enabled);
+    driver_state->unknown_capacity = false;
     peer.RefreshKvcsDfsUsageForTesting();
     EXPECT_TRUE(driver_state->deleted_keys.empty());
     KvcsExchange poll;
@@ -418,6 +423,9 @@ TEST_F(MasterServiceTest, KvcsPromotesOnlyOnConfirmedReadsAndKeepsDfs) {
     EXPECT_EQ(task.action, KvcsAction::Promote);
     EXPECT_EQ(task.source, dfs.id);
     EXPECT_EQ(service.GetReplicaList(key, tenant)->replicas.size(), 1u);
+    auto repeated = service.ExchangeKvcsTasks(client, req);
+    ASSERT_TRUE(repeated);
+    EXPECT_TRUE(repeated->tasks.empty());
     req.reads.clear();
     req.completed.push_back(
         {key, task.fence, ErrorCode::OK, task.source, task.target});
@@ -481,6 +489,29 @@ TEST_F(MasterServiceTest, KvcsRecoversDeleteWithoutLiveReplica) {
     EXPECT_FALSE(service.GetReplicaList("removed", TenantId::Default()));
 }
 
+TEST_F(MasterServiceTest, KvcsSoftPinTracksFirstPublicationAndLru) {
+    KvcsManager manager(1, false);
+    manager.ConfigureCapacity(
+        std::make_unique<KvcsCapacityProvider>(
+            1, std::make_unique<KvcsWatermarkDriver>(
+                   std::make_shared<KvcsWatermarkDriverState>())),
+        true, 0.9, 0.7);
+    auto expired = KvcsManager::Now() - 1;
+    manager.Track("pinned", 1, 64, UINT64_MAX);
+    manager.Track("expired", 2, 64, expired);
+    manager.Track("cold", 3, 64, 0);
+    EXPECT_FALSE(manager.Hit("expired", 2));
+    EXPECT_TRUE(manager.Hit("expired", 2));
+    manager.Track("expired", 2, 64, UINT64_MAX);
+    manager.Track("pinned", 1, 64, expired);
+    EXPECT_FALSE(manager.CanEvict("pinned", 1, false));
+    EXPECT_TRUE(manager.CanEvict("expired", 2, false));
+    const auto order = manager.Refresh();
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[1].first, "cold");
+    EXPECT_EQ(order[2].first, "expired");
+}
+
 TEST_F(MasterServiceTest, KvcsOnlySoftPinAndWatermark) {
     auto config = MasterServiceConfig::builder()
                       .set_default_kv_lease_ttl(1)
@@ -530,6 +561,65 @@ TEST_F(MasterServiceTest, KvcsOnlySoftPinAndWatermark) {
     ASSERT_TRUE(next);
     ASSERT_EQ(next->tasks.size(), 1u);
     EXPECT_EQ(next->tasks.front().key, "next");
+}
+
+TEST_F(MasterServiceTest, KvcsOldDeleteCannotRetryAfterRecreation) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    const auto client = generate_uuid();
+    const auto tenant = TenantId::Default();
+    ReplicateConfig cfg;
+    cfg.replica_num = 0;
+    cfg.dfs_replica_num = 1;
+    const std::string key = "reused";
+    ASSERT_TRUE(service.PutStart(client, key, tenant, 64, cfg));
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+    ASSERT_TRUE(service.Remove(key, tenant, true));
+    KvcsExchange poll;
+    poll.credit = 64;
+    auto old = service.ExchangeKvcsTasks(client, poll);
+    ASSERT_TRUE(old);
+    ASSERT_EQ(old->tasks.size(), 1u);
+    auto& task = old->tasks.front();
+    ASSERT_EQ(task.action, KvcsAction::Delete);
+
+    auto next = service.PutStart(client, key, tenant, 64, cfg);
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::ALL));
+    for (auto status : {ErrorCode::RPC_TIMEOUT, ErrorCode::OK}) {
+        poll.completed = {{key, task.fence, status, task.source, task.target}};
+        auto reply = service.ExchangeKvcsTasks(client, poll);
+        ASSERT_TRUE(reply);
+        EXPECT_TRUE(reply->tasks.empty());
+        auto current = service.GetReplicaList(key, tenant);
+        ASSERT_TRUE(current);
+        ASSERT_EQ(current->replicas.size(), 1u);
+        EXPECT_EQ(current->replicas.front().id, next->front().id);
+    }
+}
+
+TEST_F(MasterServiceTest, KvcsTwoNodesRequireBothToFail) {
+    ScopedEnvVar kvcs("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
+    MasterService service;
+    ASSERT_TRUE(service.SetKvcsCircuitBreaker(KvcsMode::Auto));
+    const auto a = generate_uuid(), b = generate_uuid();
+    KvcsExchange first, second;
+    first.node = "a";
+    second.node = "b";
+    auto poll = [&](auto client, auto& req) {
+        return service.ExchangeKvcsTasks(client, req).value().isolated;
+    };
+    EXPECT_FALSE(poll(a, first));
+    EXPECT_FALSE(poll(b, second));
+    first.calls = first.failures = 20;
+    EXPECT_TRUE(poll(a, first));
+    EXPECT_FALSE(poll(b, second));
+    second.calls = second.failures = 20;
+    EXPECT_TRUE(poll(b, second));
+    ASSERT_TRUE(service.SetKvcsCircuitBreaker(KvcsMode::ForceOpen));
+    ASSERT_TRUE(service.SetKvcsCircuitBreaker(KvcsMode::Auto));
+    second.calls = second.failures = 0;
+    EXPECT_TRUE(poll(b, second));
 }
 
 TEST_F(MasterServiceTest, KvcsLateFinalizeCannotTouchRecreatedKey) {
@@ -593,6 +683,13 @@ TEST_F(MasterServiceTest, KvcsAutoRequiresMajorityAndThreeSuccessfulProbes) {
     ASSERT_TRUE(service.SetKvcsCircuitBreaker(KvcsMode::Auto));
     for (int i = 0; i < 3; ++i) {
         auto reply = service.ExchangeKvcsTasks(client, req);
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (reply && reply->tasks.empty() &&
+               std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            reply = service.ExchangeKvcsTasks(client, req);
+        }
         ASSERT_TRUE(reply);
         ASSERT_EQ(reply->tasks.size(), 1u);
         auto probe = reply->tasks[0];
@@ -600,7 +697,6 @@ TEST_F(MasterServiceTest, KvcsAutoRequiresMajorityAndThreeSuccessfulProbes) {
         req.completed = {{probe.key, probe.fence}};
         EXPECT_EQ(service.ExchangeKvcsTasks(client, req)->isolated, i < 2);
         req.completed.clear();
-        if (i < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1010));
     }
 }
 

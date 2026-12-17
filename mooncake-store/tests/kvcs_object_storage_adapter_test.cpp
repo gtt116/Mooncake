@@ -153,6 +153,60 @@ KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
 }
 
+TEST(KvcsBatchWindowTest, ReadAndWriteRespectWidthAndSharedDeadline) {
+    using namespace std::chrono_literals;
+    const std::array<size_t, 10> indices{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::array<char, indices.size()> buffers{};
+    const auto caller = std::this_thread::get_id();
+    for (bool read : {false, true}) {
+        std::vector<KvcsIoRequest> destinations;
+        if (read) {
+            for (auto& c : buffers)
+                destinations.push_back({"key", {{&c, 1}}, 1});
+        }
+        for (size_t width : {0, 1, 8}) {
+            SCOPED_TRACE(::testing::Message() << read << "/" << width);
+            KvcsBatchWindow window(width);
+            KvcsIoResults results(indices.size());
+            std::atomic<size_t> active{0}, calls{0};
+            std::promise<void> full, last;
+            auto release = full.get_future().share();
+            auto refilled = last.get_future();
+            window.Run(destinations, indices, 1, INT64_MAX, results,
+                       [&](size_t i, size_t count) {
+                           EXPECT_EQ(count, 1u);
+                           ++calls;
+                           if (width < 2) {
+                               EXPECT_EQ(std::this_thread::get_id(), caller);
+                               EXPECT_EQ(i + 1, calls.load());
+                               return;
+                           }
+                           const auto running = ++active;
+                           EXPECT_LE(running, width);
+                           if (i < width) {
+                               if (running == width) full.set_value();
+                               EXPECT_EQ(release.wait_for(3s),
+                                         std::future_status::ready);
+                           }
+                           if (i == 0) {
+                               EXPECT_EQ(refilled.wait_for(3s),
+                                         std::future_status::ready);
+                           }
+                           if (i == indices.back()) last.set_value();
+                           --active;
+                       });
+            EXPECT_EQ(calls.load(), indices.size());
+            window.Run(
+                destinations, indices, 1, 0, results,
+                [](size_t, size_t) { ADD_FAILURE() << "expired batch"; });
+            for (const auto& result : results) {
+                ASSERT_FALSE(result);
+                EXPECT_EQ(result.error(), ErrorCode::RPC_TIMEOUT);
+            }
+        }
+    }
+}
+
 TEST(KvcsBatchWindowTest, RefillsBeforeFirstBatchFinishesAndDrains) {
     using namespace std::chrono_literals;
     KvcsBatchWindow window(2);
@@ -228,7 +282,7 @@ TEST(KvcsBatchWindowTest, WritesRefillAndKeepPerBatchErrors) {
 }
 
 TEST(KvcsBatchWindowTest, OverlappingDestinationsStayOrderedAndTimeoutSkipsIo) {
-    KvcsBatchWindow window(2);
+    KvcsBatchWindow window(8);
     char buffer[3]{};
     std::vector<KvcsIoRequest> requests{{"a", {{buffer, 2}}, 2},
                                         {"b", {{buffer + 1, 2}}, 2}};
@@ -394,6 +448,7 @@ TEST(KvcsObjectStorageAdapterTest, SingleIndexDefaultsToZero) {
     for (auto value : {"", "-1", "2,3", "4294967296", "no"}) {
         setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", value, 1);
         EXPECT_EQ(LoadKvcsMountpointIndex().error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(MakeAdapter().Init().error(), ErrorCode::INVALID_PARAMS);
     }
 }
 
@@ -555,7 +610,11 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
 
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
-    auto created = CreateKvcsLowLevelDriver(1);
+    ScopedEfcEnvironment environment;
+    setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", "1", 1);
+    const auto index = LoadKvcsMountpointIndex();
+    ASSERT_TRUE(index);
+    auto created = CreateKvcsLowLevelDriver(*index);
     ASSERT_TRUE(created);
     auto& driver = **created;
     ASSERT_TRUE(driver.Init());
@@ -585,6 +644,12 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     auto after_delete = driver.BatchGet({&get, 1});
     ASSERT_FALSE(after_delete[0]);
     EXPECT_EQ(after_delete[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+    auto probe = CreateKvcsLowLevelDriver(*index, true);
+    ASSERT_TRUE(probe);
+    ASSERT_TRUE((*probe)->Init());
+    ASSERT_TRUE((*probe)->BatchPut({&put, 1})[0]);
+    ASSERT_TRUE((*probe)->BatchGet({&get, 1})[0]);
+    ASSERT_TRUE((*probe)->BatchDelete(keys)[0]);
 }
 #endif
 

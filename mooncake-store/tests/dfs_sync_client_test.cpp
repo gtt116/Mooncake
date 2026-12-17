@@ -68,7 +68,7 @@ class TestDiskDriver final : public KvcsDriver {
         for (size_t i = 0; i < keys.size(); ++i) {
             if (!std::filesystem::exists(root_ / keys[i].logical_key))
                 out[i] = tl::unexpected(ErrorCode::OBJECT_NOT_FOUND);
-            else if (fail_query) {
+            else if (fail_query || keys[i].logical_key == failed_query_key) {
                 ++query_errors;
                 out[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
             }
@@ -95,6 +95,10 @@ class TestDiskDriver final : public KvcsDriver {
         return out;
     }
     KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+        reads += requests.size();
+        if (timeout)
+            return KvcsIoResults(requests.size(),
+                                 tl::unexpected(ErrorCode::RPC_TIMEOUT));
         std::lock_guard lock(mutex_);
         KvcsIoResults out(requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
@@ -116,10 +120,13 @@ class TestDiskDriver final : public KvcsDriver {
             if (std::filesystem::remove(root_ / key)) ++deletes;
         return KvcsIoResults(keys.size());
     }
+    std::atomic<int> reads = 0;
+    std::atomic<bool> timeout = false;
     std::atomic<int> puts = 0;
     std::atomic<int> deletes = 0;
     std::atomic<int> query_errors = 0;
     std::atomic<bool> fail_query = false;
+    ObjectKey failed_query_key;
     std::atomic<bool> blocked = false;
 
    private:
@@ -358,6 +365,10 @@ TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
     ASSERT_TRUE(before);
     ASSERT_EQ(before->replicas.size(), 1u);
     ASSERT_TRUE(before->replicas.front().is_memory_replica());
+    std::string memory(value.size(), 'x');
+    std::vector<Slice> read_memory{{memory.data(), memory.size()}};
+    ASSERT_TRUE(writer_->Get(key, *before, read_memory));
+    EXPECT_EQ(memory, value);
     disk_->blocked = false;
     ASSERT_TRUE(Eventually([&] { return QueryDfsOnly(key).has_value(); }));
     ExpectDfsValue(key, value);
@@ -459,6 +470,52 @@ TEST_F(KvcsTieringClientTest, FailedQueriesNeverDeleteExistingObjects) {
     EXPECT_EQ(disk_->puts, 1);
     for (auto key : {"single", "batch", "async"})
         EXPECT_TRUE(std::filesystem::exists(path(key))) << key;
+}
+
+TEST_F(KvcsTieringClientTest, MixedUpsertOnlyWritesMisses) {
+    std::vector<std::string> keys{"existing", "failed", "missing"};
+    std::vector<std::string> values(keys.size(), "same");
+    auto slices = MakeSlices(values);
+    for (auto i : {0, 1})
+        std::ofstream(std::filesystem::path(root_) / EncodeKvcsKey(keys[i]))
+            << values[i];
+    disk_->failed_query_key = EncodeKvcsKey(keys[1]);
+    auto results = writer_->BatchUpsert(keys, slices, DfsOnlyConfig());
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_TRUE(results[0] && !results[1] && results[2]);
+    ExpectNotFound(keys[1]);
+    EXPECT_EQ(disk_->puts, 1);
+    EXPECT_EQ(disk_->deletes, 0);
+    EXPECT_TRUE(writer_->Upsert(keys[0], slices[0], DfsOnlyConfig()));
+    EXPECT_EQ(disk_->puts, 1);
+}
+
+TEST_F(KvcsTieringClientTest,
+       TimeoutPreservesReplicaAndIsolationBlocksCachedReads) {
+    const std::string key = "held";
+    std::string value(4096, 'a'), output(value.size(), 'x');
+    std::vector<Slice> data{{value.data(), value.size()}},
+        read{{output.data(), output.size()}};
+    ASSERT_TRUE(writer_->Put(key, data, DfsOnlyConfig()));
+    auto cached = QueryDfsOnly(key);
+    ASSERT_TRUE(cached);
+    disk_->timeout = true;
+    EXPECT_FALSE(writer_->Get(key, *cached, read));
+    EXPECT_GT(disk_->reads, 0);
+    disk_->timeout = false;
+    ASSERT_TRUE(QueryDfsOnly(key));
+    ASSERT_TRUE(writer_->Get(key, *cached, read));
+    ASSERT_EQ(output, value);
+    ASSERT_TRUE(master_.service()->SetKvcsCircuitBreaker(KvcsMode::ForceOpen));
+    ASSERT_TRUE(Eventually([&] { return !writer_->Get(key, *cached, read); }));
+    const auto reads = disk_->reads.load();
+    EXPECT_FALSE(writer_->Get(key, *cached, read));
+    std::unordered_map<std::string, std::vector<Slice>> batch{{key, read}};
+    auto results = writer_->BatchGet({key}, {*cached}, batch);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0]);
+    EXPECT_EQ(disk_->reads, reads);
+    EXPECT_EQ(disk_->deletes, 0);
 }
 
 TEST_F(KvcsTieringClientTest, RemoveDuringOffloadCleansLateWrite) {
