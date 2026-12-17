@@ -2,185 +2,185 @@
 orphan: true
 ---
 
-# Mooncake Store v0.3.14 的 KVCS 分层缓存设计
+# KVCS tiering for Mooncake Store v0.3.14
 
-设计稿 · 基线 [v0.3.14（e1ea5d31）](https://github.com/kvcache-ai/Mooncake/tree/e1ea5d31bb5e46ff2df9f90e7c2fbaf52fcdee8c/mooncake-store) · 参考 [6585fea 的 KvcsManager](https://github.com/kvcache-ai/Mooncake/blob/6585fea6847aa555baf3c3f0bc313b0e20a8b86c/mooncake-store/include/storage/kvcs_manager.h#L26-L49)
+Design draft based on [v0.3.14 (e1ea5d31)](https://github.com/kvcache-ai/Mooncake/tree/e1ea5d31bb5e46ff2df9f90e7c2fbaf52fcdee8c/mooncake-store). See also [KvcsManager at 6585fea](https://github.com/kvcache-ai/Mooncake/blob/6585fea6847aa555baf3c3f0bc313b0e20a8b86c/mooncake-store/include/storage/kvcs_manager.h#L26-L49).
 
-**默认在内存写入成功后异步下沉，支持显式同步写。** 内存和 KVCS 独立淘汰，热点回迁保留 KVCS 副本。KVCS 故障时可单独隔离，恢复后直接使用原有副本。
+**By default, Mooncake commits the memory replica first and offloads it to KVCS asynchronously.** Callers can request a synchronous write. Each tier evicts replicas independently. Promoting a hot object to memory preserves its KVCS replica. During a KVCS outage, Mooncake can isolate the tier and reuse its committed replicas when service resumes.
 
-## 1. 副本与职责
+## 1. Replicas and responsibilities
 
-Mooncake 通过 `kvcs-lowlevel` 接入 `disk`，沿用单租户、单目标。假定所有 Client 看到的对象一致，查询命中表示对象已完整可读。
+Mooncake uses the `kvcs-lowlevel` adapter with the `disk` backend, a single tenant, and a single storage target. The design assumes that all clients see the same objects and that a query hit means the complete object is readable.
 
-M 表示 MEMORY，K 表示已提交的 KVCS 副本。每个 key 最多一个逻辑 K，类型仍为 `ReplicaType::DFS`。
+**M** denotes a memory replica (`MEMORY`). **K** denotes a committed KVCS replica. Each key has at most one logical K, represented by `ReplicaType::DFS`.
 
-**K 没有 client owner。** `ObjectMetadata.client_id` 记录写入者，任务中的 client ID 标识执行者。[Client 下线](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L2641-L2653)不回收 K。即使所有 Client 重启，新 Client 接入同一 KVCS 后也能凭 Master 已提交的描述符读取 K。
+**K has no client owner.** `ObjectMetadata.client_id` identifies the writer. The client ID in a task identifies its executor. K survives [client departure](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L2641-L2653). Even after all clients restart, any client connected to the same KVCS can read K using the descriptor committed by the master.
 
-| 组件 | 职责与边界 |
+| Component | Responsibilities |
 | --- | --- |
-| `MasterService` | 统一管理 `ObjectMetadata`、对象锁、副本分配与提交、OpLog。 |
-| `KvcsManager` | 从 Master 迁入容量监控，维护 KVCS 索引、待完成操作、任务队列和熔断状态。通过回调请求 Master 校验和提交。 |
-| `KvcsWorker` | 仅在 KVCS Client 启动，独立线程批量执行下沉、回迁、清理和探测。复用 `DistributedStorageBackend` 和 SDK。 |
+| `MasterService` | Manages `ObjectMetadata`, object locks, replica allocation and commit, and the operation log (OpLog). |
+| `KvcsManager` | Monitors capacity and maintains the KVCS index, pending operations, task queues, and circuit breaker state. Calls back into the master for validation and commit. |
+| `KvcsWorker` | Runs on KVCS-enabled clients only. A dedicated thread batches offloads, promotions, cleanup, and probes through `DistributedStorageBackend` and the SDK. |
 
-仅在 `UsesKvcs()` 时启用。复用 DFS 读路径，跳过本地 SSD 下沉调度，不依赖 `enable_offload`。普通 DFS、`LocalSsdManager`、`ClientTaskManager` 及其线程池保持原样。
+This path runs when `UsesKvcs()` is true. It reuses the DFS read path, bypasses local SSD offload scheduling, and operates independently of `enable_offload`. Regular DFS, `LocalSsdManager`, `ClientTaskManager`, and their thread pools retain their existing behavior.
 
-## 2. 写入策略
+## 2. Write policy
 
-单条和批量 Put、Upsert 共用策略。取消 [Client 强制请求 DFS 副本](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L582-L590)。默认 `dfs_replica_num=0` 只表示前台无需分配 K，Master 在首次提交 M 时独立决定下沉。显式请求 1 或开启同步模式时前台要求一个 K。
+Single and batched `Put` and `Upsert` calls follow the same policy. The client no longer [forces a DFS replica request](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L582-L590). With the default `dfs_replica_num=0`, the foreground write can complete without K. The master decides whether to offload when it first commits M. Setting `dfs_replica_num=1` or enabling synchronous writes requires one K before the call succeeds.
 
-| 模式 | 提交流程 | 成功返回的含义 |
+| Mode | Commit sequence | What success guarantees |
 | --- | --- | --- |
-| 默认异步 | 首次 `PutEnd` 时选一个有效 M，增加 `refcnt`，登记 `WRITE`。源内存所在 Client 后台写 K，成功后发布 K 并解除引用。 | M 已提交。下沉完成前若唯一数据源丢失，缓存可能丢失。 |
-| 同步、显式要求 DFS 或纯 DFS 写 | 先登记 `WRITE`，再由前台写 K，全部要求的副本成功后一起提交。 | K 已提交。失败返回错误，不降级。 |
+| Asynchronous (default) | At the first `PutEnd`, the master selects a valid M, increments its `refcnt`, and records a `WRITE`. The client holding M writes K in the background. On success, the master publishes K and releases the reference. | M is committed. Losing the only source before offload finishes can lose the cache entry. |
+| Synchronous, explicit DFS replica, or DFS-only | Record a `WRITE` before the foreground write to KVCS. Commit all required replicas together once every write succeeds. | K is committed. A failure returns an error without falling back to a memory-only write. |
 
-只有带 `WRITE` 的 M 需要下沉。重复提交、复制、回迁和淘汰 K 都不重新下沉。同名 Put 保持幂等。同步请求遇到已有 M 但无 K 时，等待同版任务或返回未就绪，避免[将已存在误报为同步成功](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L2106-L2111)。
+Only an M with a pending `WRITE` needs offload. Repeated commits, copies, promotions, and eviction of K do not trigger another offload. A repeated `Put` is idempotent. If M already exists without K, a synchronous request waits for the matching allocation's task or reports that K is not ready. This prevents [reporting an existing key as a successful synchronous write](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L2106-L2111).
 
-### 不可变 KVCache 沿用 mc1
+### Immutable KV cache entries and the mc1 key format
 
-**同一存储命名空间内，同一个 key 始终对应相同内容**，包括 Upsert、删除后重建和切主重试。调用方对不同内容使用新 key。KVCS 查、写、读、删沿用 [`mc1:<hex(logical_key)>`](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/storage/distributed/kvcs/kvcs_driver.h#L25-L40)，保留原 DFS 描述符。已有 K 可直接复用，同名写发现长度或校验值冲突时拒绝。普通 DFS 的行为不变。
+**Within a storage namespace, a key always identifies the same content.** This applies across `Upsert`, recreation after deletion, and retries after failover. Callers must use a new key for different content. KVCS queries, writes, reads, and deletes keep the [`mc1:<hex(logical_key)>`](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/storage/distributed/kvcs/kvcs_driver.h#L25-L40) format and existing DFS descriptors. Writes can reuse K. A conflicting length or checksum for the same key causes the write to fail. Regular DFS behavior is unchanged.
 
-**允许已发出的旧删除导致一次缓存丢失。** 同名重建可能先命中旧 K，随后旧 `DELETE` 才完成。读到确定缺失时保留 M，仅剩 K 时返回 miss，由上层重算。`Exists` 命中后仍需处理 Get miss。尚未发出的旧删除和后续重试在重新登记 K 写入时取消。
+**An in-flight delete can cause a cache miss after recreation.** A new write can reuse K before an older `DELETE` completes. If a read confirms that K is missing, Mooncake keeps M when available. If K was the only replica, the caller receives a miss and can recompute the entry. Callers must handle a `Get` miss even after `Exists` succeeds. Registering a new write to KVCS cancels older deletes that have yet to start and stops retries of old deletes.
 
-### 先查后写
+### Query before writing
 
-在 `KvcsDriver` 增加 `BatchQuery`，调用 `kvcs_ll_batch_query`。同步和异步共用 [KvcsObjectStorageAdapter::PutBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_object_storage_adapter.cpp#L152-L175)，移除写前 `BatchDelete`。
+`KvcsDriver::BatchQuery` calls `kvcs_ll_batch_query`. Synchronous and asynchronous writes share [KvcsObjectStorageAdapter::PutBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_object_storage_adapter.cpp#L152-L175). Both paths omit the pre-write `BatchDelete`.
 
-| 同一目标上的查询结果 | 逐项处理 |
+| Query result on the target | Action for each entry |
 | --- | --- |
-| `ok` | 复用已有对象，跳过写入。全命中时不调用 `BatchPut`。 |
-| 确定的 `not_found` | 仅将缺失项送入 `BatchPut`，结果按原下标返回。 |
-| 超时、不可用、返回数量异常 | 受影响项不写、不发布，按错误类型重试或失败。 |
-| 查询后并发写入返回 `EEXIST` | 复查后按相同命中规则处理。 |
+| `ok` | Reuse the object. Skip `BatchPut` entirely if every key hits. |
+| Confirmed `not_found` | Send only missing entries to `BatchPut` and return results in the original order. |
+| Timeout, service unavailable, or unexpected result count | Leave affected entries unwritten and unpublished. Retry or fail according to the error. |
+| `EEXIST` from a concurrent write after the query | Query again and apply the same reuse rules. |
 
-低层查询的 `total_size=0` 表示未提供长度，不据此判定缺失。
+A low-level result of `total_size=0` means the backend omitted the length. It does not establish that the object is missing.
 
-## 3. 独立淘汰与热点回迁
+## 3. Independent eviction and promotion
 
-`KvcsManager` 为已发布的 K 维护一份 LRU 索引，含逻辑 key、副本 ID、最近命中时间和窗口计数。随 K 发布和移除更新，覆盖仅有 K 的对象。[DRAM 索引](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/metadata/lease_eviction_index.h#L60-L65)和 `KeySlot` 布局不变。
+`KvcsManager` maintains an LRU index for published K replicas, including objects with only K. Each entry tracks the logical key, replica ID, last hit time, and hit count within the current window. Publishing or removing K updates this index. The [DRAM index](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/metadata/lease_eviction_index.h#L60-L65) and `KeySlot` layout stay unchanged.
 
-`KvcsManager` 周期调用 `kvcs_ll_mp_stat()`，只取 `index == mountpoint_index` 的一行。默认用 `index=0` 的全池汇总计算水位（`used_bytes / total_bytes`），不累加明细或其他节点的统计。缓冲区不足时按 `count_out` 扩容重试。调用失败、匹配行缺失或重复、总容量为零或已用量超过总容量时，容量视为未知。
+`KvcsManager` periodically calls `kvcs_ll_mp_stat()` and selects the single row where `index == mountpoint_index`. The default `index=0` gives the pool-wide aggregate. The manager computes utilization as `used_bytes / total_bytes` from that row alone. If the buffer is too small, it resizes it using `count_out` and retries. Capacity is unknown if the call fails, the selected row is absent or duplicated, total capacity is zero, or usage exceeds capacity.
 
-| 触发条件 | 副本变化 | 约束 |
+| Trigger | Transition | Rules |
 | --- | --- | --- |
-| DRAM 淘汰 | M + K → K，或 M → 移除对象 | 复用内存回收逻辑，跳过被下沉任务引用的源副本。 |
-| KVCS 超过高水位 | M + K → M，或 K → 移除对象 | 按冷到热回收到低水位。容量未知时暂停，扣除已安排的释放量，避免重复淘汰。 |
-| K 实际读取成功，默认 60 秒内命中 2 次 | K → M + K | 无可用 M、无在途回迁且内存水位和配额允许时，分配临时 M。目标 Client 从 K 读取完整对象，校验成功再发布 M。 |
+| DRAM eviction | M + K → K, or M → object removed | Use the existing memory reclamation path. Skip replicas referenced by offload tasks. |
+| KVCS exceeds its high watermark | M + K → M, or K → object removed | Evict the least recently used replicas first until usage reaches the low watermark. Account for space already scheduled for release. Pause eviction while capacity is unknown. |
+| Successful reads of K reach the threshold (two in 60 seconds by default) | K → M + K | Allocate a temporary M if no usable M exists, no promotion is in progress, and memory watermarks and quotas permit it. The target client reads the entire object from K and verifies it before publishing M. |
 
-淘汰前在对象锁下复核副本 ID、读租约、对象级硬软 pin、引用和分组规则。回迁期间保护 K，失败仅回收临时 M。只统计前台成功读取 K 的次数，排除 Exists、查询副本、搬运及探测。
+Before eviction, recheck the replica ID, read leases, object-level hard and soft pins, references, and grouping rules under the object lock. Protect K throughout promotion. If promotion fails, reclaim only the temporary M. Only successful foreground reads of K count toward promotion. `Exists` calls, replica lookups, transfers, and probes do not count.
 
-只有明确的单对象缺失才按读取时的 Master `view_version` 和副本 ID [清理 K 元数据](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L5293-L5310)，不再发物理删除。将 [KVCS_NAMESPACE_NOT_FOUND](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L77-L86) 归为服务异常。
+Only a confirmed miss for an individual object can [remove metadata for K](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L5293-L5310). The master's `view_version` and replica ID must match those observed at read time. This cleanup issues no physical delete. [KVCS_NAMESPACE_NOT_FOUND](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L77-L86) indicates a service error.
 
-### 重要 key 的 DFS soft-pin
+### DFS soft pins for important keys
 
-[v0.3.14 的对象级 soft-pin](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L165-L188) 同时影响内存和 [KVCS 淘汰](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L449-L455)。保留其语义，另给写入方一个只保护 K 的选项 `ReplicateConfig.dfs_soft_pin_ttl_ms`。
+The [object-level soft pin in v0.3.14](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L165-L188) affects both memory and [KVCS eviction](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L449-L455). Its semantics stay the same. Writers can use `ReplicateConfig.dfs_soft_pin_ttl_ms` to protect K alone.
 
-- 默认不加保护。正值随 `WRITE` 传递，首次发布 K 时开始计时。`KvcsManager` 在 K 的 LRU 条目上记录到期时间。读取、重复 Put、回迁均不续期。到期后按普通 K 参与淘汰。
-- KVCS 先按 LRU 淘汰普通 K，仍需回收时才按 `allow_evict_soft_pinned_objects` 决定是否淘汰保护期内的 K。M 可独立淘汰，回迁得到的 M 不继承 DFS soft-pin。
-- 该选项只影响水位淘汰。重要 key 如需确认下沉成功，可同时选同步写。显式 Remove、已发出的旧删除和后端丢失仍可能使 K 消失。
+- Protection is off by default. A positive TTL travels with `WRITE` and starts when the master first publishes K. `KvcsManager` stores the expiration time in the LRU entry. Reads, repeated `Put` calls, and promotions leave the deadline unchanged. Once the pin expires, K returns to normal eviction priority.
+- KVCS first evicts unprotected replicas in LRU order. If it still needs space, `allow_evict_soft_pinned_objects` determines whether it can evict protected replicas. M remains independently evictable. A promoted M does not inherit the DFS soft pin.
+- The pin affects watermark eviction only. Writers that require confirmation of offload can also request a synchronous write. Explicit `Remove` calls, older deletes already in flight, or backend data loss can still remove K.
 
-## 4. 任务与并发
+## 4. Tasks and concurrency
 
-新增批量 RPC `ExchangeKvcsTasks`。Worker 周期上报完成结果、命中、故障统计及可接收字节数，Master 返回任务和熔断状态。空闲时也轮询。启用熔断时，状态过期或本节点退避按隔离处理，控制和探测继续。
+The `ExchangeKvcsTasks` batch RPC lets workers report completions, hits, failures, and the number of bytes they can accept. The master returns tasks and circuit breaker state. Workers poll even when idle. With the breaker enabled, a worker suspends KVCS data access when its state expires or its node enters backoff. Control messages and probes continue.
 
-- 每个 key 每个方向只允许一个有效任务。调度和提交时核对 Master `view_version`、熔断代次、任务 ID、执行者和源、目标副本 ID。KVCS 前台 Start 返回分配标识，单条和批量 End、Revoke 逐项回传校验。迟到回调不能修改新分配。
-- 限制任务数、字节数和源内存占用时间。执行者退出可换同版有效源重试。队列满或重试耗尽时保留 M、记录降级并清理未提交的写入。
-- 对象锁内登记和校验，锁外做 I/O、等待日志。超时只撤销提交资格，确认在途访问结束或被隔离后才复用缓冲区。
+- Allow at most one active task per key in each direction. At scheduling and commit, validate the master's `view_version`, breaker generation, task ID, executor, and source and target replica IDs. Foreground `Start` calls return an allocation ID. Single and batched `End` and `Revoke` calls return this ID for each entry so late callbacks cannot modify a newer allocation.
+- Bound the number of tasks, bytes in flight, and time spent holding source memory. If an executor exits, retry with a valid source from the same allocation. When the queue fills or retries run out, retain M, record the degraded write, and clean up uncommitted data.
+- Register and validate tasks under the object lock. Release the lock before I/O or waiting for the log. A timeout revokes permission to commit. Reuse buffers only after outstanding access has finished or been fenced off.
 
-## 5. 独立熔断
+## 5. KVCS circuit breaker
 
-Master 统一控制 KVCS 读路由和任务调度。**断开 KVCS 时保留已提交的 K**，无需扫描或改写副本。Client 在 SDK 调用前检查本地熔断状态，防止已缓存的描述符绕过隔离。控制通道保持运行。
+The master controls KVCS read routing and task scheduling. **Opening the breaker preserves committed K replicas** without scanning or rewriting them. Clients check local breaker state before calling the SDK so cached descriptors cannot bypass isolation. The control channel stays active.
 
-| 状态 | 行为与转换 |
+| State | Behavior and transitions |
 | --- | --- |
-| 正常 `CLOSED` | 按 EFC 节点统计。10 秒内至少 20 次调用且失败率达到 50% 时本节点退避。过半活跃节点异常才全局熔断，单节点按本机判断。低流量辅以探测。 |
-| 隔离 `OPEN` | 停止 KVCS 业务 I/O，冷却 10 秒后进入半开。人工隔离时探测只报告状态。 |
-| 探测 `HALF_OPEN` | 轮选节点，按业务相同的 `mountpoint_index` 写入专用 key、读回比对、删除。单次超时 1 秒，连续 3 轮通过后恢复，失败重新冷却。 |
+| `CLOSED` | Track failures per EFC node. A node backs off after at least 20 calls in 10 seconds with a failure rate of 50% or higher. Open the global breaker when a majority of active nodes are unhealthy. A single-node deployment uses that node's result. Supplement low traffic with probes. |
+| `OPEN` | Suspend KVCS data I/O. Enter `HALF_OPEN` after a 10-second cooldown. When the breaker is forced open, probes only report status. |
+| `HALF_OPEN` | Rotate through nodes. On the same `mountpoint_index` as normal traffic, write a dedicated probe key, read and verify it, then delete it. Each probe has a one-second timeout. Close after three consecutive successful rounds. A failure restarts the cooldown. |
 
-计入超时、连接失败、服务或挂载点不可用。排除正常 miss、参数错误和容量不足。若探测仅因满盘写失败，先验证读和清理能力，释放空间后再试写。
+Count timeouts, connection failures, and unavailable services or mountpoints. Exclude ordinary misses, invalid arguments, and insufficient capacity. If a probe write fails solely because the disk is full, verify reads and cleanup first. Retry the write after space becomes available.
 
-| 隔离期间 | 业务语义 |
+| Operation while isolated | Behavior |
 | --- | --- |
-| Get、Exists、批量查询 | 优先使用 M。仅有 K 时对外表现为缓存 miss，内部标记为熔断跳过，不清理 K。 |
-| 异步写 | 新写只提交 M。对仅有 K 的同名写，成功提交 M 后才返回成功，原 K 保留。 |
-| 同步或纯 DFS 写 | 快速返回 `DFS_SERVICE_UNAVAILABLE`。 |
-| 后台任务 | DRAM 淘汰照常。暂停 K 淘汰和回迁，撤销未完成的后台下沉，安全解除引用。 |
-| Remove | 先提交逻辑删除和 `DELETE`，延后物理删除。恢复时只执行仍有效的删除。 |
+| `Get`, `Exists`, and batch queries | Serve M when available. A key with only K appears as a miss. Internally, record that the breaker skipped the read and keep K. |
+| Asynchronous write | Commit only M for new writes. For an existing key with only K, keep K and report success once M commits. |
+| Synchronous or DFS-only write | Fail immediately with `DFS_SERVICE_UNAVAILABLE`. |
+| Background work | Continue DRAM eviction. Pause KVCS eviction and promotion, cancel unfinished background offloads, and release references safely. |
+| `Remove` | Commit the logical removal and `DELETE` first. Defer physical deletion and execute only valid deletes after recovery. |
 
-恢复时先放开读取、处理积压删除并刷新容量，再限速恢复下沉及回迁。隔离期间新写的 M 不做全量补写。
+On recovery, resume reads, process pending deletes, and refresh capacity. Then resume offload and promotion at a limited rate. Recovery skips a full scan to backfill memory replicas written during isolation.
 
-## 6. Master HA 与 OpLog
+## 6. Master HA and OpLog
 
-沿用 `PUT_END` 记录变更后所有已提交副本，最后一个副本移除时写 `REMOVE`。待完成操作表按逻辑 key 保存当前 `WRITE` 或 `DELETE`、操作标识和相关副本 ID。操作标识仅用于区分新旧请求，不参与 KVCS key 编码。
+`PUT_END` records all committed replicas after a change. Removing the last replica emits `REMOVE`. The pending operations table stores the current `WRITE` or `DELETE`, operation ID, and associated replica IDs by logical key. The operation ID distinguishes requests across generations and stays out of the KVCS key.
 
-申请 DFS soft-pin 时，`WRITE` 记录请求的 TTL，发布 K 后 `PUT_END` 和快照保存绝对到期时间。切主按剩余时间恢复，移除 K 时清除。原[对象级 soft-pin](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/store/mooncake-store.md#L435-L449) 仍只在运行时生效。
+For a DFS soft pin, `WRITE` records the requested TTL. Once K is published, `PUT_END` and snapshots store the absolute expiration time. Failover preserves the remaining lifetime. Removing K clears the pin. The existing [object-level soft pin](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/store/mooncake-store.md#L435-L449) remains runtime-only.
 
-用 [OrderedOpLogWriter::CommitBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/ha/oplog/ordered_oplog_writer.h#L90-L108) 原子提交对象和操作表的变化，同一 key 按序生效。
+[OrderedOpLogWriter::CommitBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/include/ha/oplog/ordered_oplog_writer.h#L90-L108) commits object and pending operation changes atomically. Updates to the same key take effect in order.
 
-| 事件 | 对象状态 | 待完成操作 |
+| Event | Object state | Pending operation |
 | --- | --- | --- |
-| 异步写入获准下沉 | M | 登记 `WRITE`，同时取代旧 `DELETE` |
-| 同步写入开始 | 保留原已提交状态 | 同上 |
-| 下沉或同步写成功 | 发布 K 和其他已完成副本 | 清除对应 `WRITE` |
-| 写入放弃或最后一个源 M 确认丢失 | 不发布 K，按剩余副本更新对象 | 可能已有物理对象且无有效 K 时转 `DELETE`，否则清除 `WRITE` |
-| M + K 淘汰 M，或 K 回迁完成 | K 或 M + K | 无 |
-| K 淘汰或 Remove | 剩余副本或删除 | 对移除的 K 登记 `DELETE`，在途写按取消处理。 |
-| 物理删除完成，确认无迟到写 | 不变 | 清除对应 `DELETE` |
+| Asynchronous write accepted for offload | M | Record `WRITE`, replacing any older `DELETE`. |
+| Synchronous write starts | Keep the previous committed state. | Record `WRITE`, replacing any older `DELETE`. |
+| Offload or synchronous write succeeds | Publish K and the other completed replicas. | Clear the matching `WRITE`. |
+| Write abandoned or last source M confirmed lost | Leave K unpublished and retain any surviving replicas. | If a physical object may exist without a valid K, replace `WRITE` with `DELETE`. Otherwise clear `WRITE`. |
+| Eviction of M from M + K, or successful promotion | K or M + K, respectively | None. |
+| Eviction of K or explicit removal | Keep remaining replicas or remove the object. | Record `DELETE` for the removed K and cancel any write in flight. |
+| Physical delete completes with no late write possible | Unchanged | Clear the matching `DELETE`. |
 
-### 提交与回收
+### Commit and cleanup
 
-- **写前持久化 `WRITE`，删前持久化副本移除和 `DELETE`。** 取消 Client [按逻辑 key 直接删除](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L3899-L3905)。仅在 KVCS + OpLog 下改变 [Put 返回时机](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L5635-L5647)，异步等 M 和获准的 `WRITE` 持久化，同步等含 K 的提交持久化。日志失败不确认成功、不提前释放资源。
-- 仅在移除和清理可恢复后解除 [OpLog 下禁用 KVCS 淘汰的限制](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L8005-L8008)。删除每次派发前复核操作标识，已有 K 或新 `WRITE` 时禁止旧删除重试。确认无在途写后，已不存在也视为成功。
-- SDK 写超时后，迟到写可能在删除后重建孤儿对象。无法确认旧写结束或已被后端隔离时，保留清理记录并告警，不能凭一次查询缺失销账。
+- **Persist `WRITE` before writing. Persist replica removal and `DELETE` before physical deletion.** The client stops [deleting directly by logical key](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/client_service.cpp#L3899-L3905). Only KVCS with OpLog changes [when Put returns](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L5635-L5647). Asynchronous writes wait for M and any accepted `WRITE` to become durable. Synchronous writes wait for a durable commit that includes K. A log failure prevents acknowledgment and early release of resources.
+- Lift the [restriction on KVCS eviction with OpLog](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/master_service.cpp#L8005-L8008) only once removal and cleanup can recover after failover. Before each delete dispatch, recheck the operation ID. An existing K or a new `WRITE` blocks retries of older deletes. Once all writes have finished, an already absent object counts as a successful delete.
+- A timed-out SDK write can finish after deletion and recreate an orphan. Keep the cleanup record and raise an alert until the old write has finished or the backend has fenced it off. A single query miss cannot settle the operation.
 
-### 主备切换
+### Failover
 
-备机重放对象及操作表，两者一起进快照，按完整批次截断日志。任务队列、热度、执行者及自动熔断计数不持久化。
+The standby replays both the object and pending operations tables. Snapshots capture them together. Log truncation occurs only at complete batch boundaries. Task queues, hit counts, executor assignments, and automatic breaker counters are transient.
 
-1. 新主恢复已提交副本，重建 K 索引。自动模式先探测，人工隔离继续生效。
-2. 有效异步 `WRITE` 按先查后写规则恢复。确认缺失时等待同一分配的 M 重新挂载后重试。恢复期限随 `WRITE` 保存，切主不重置。
-3. 未提交的同步写、到期仍无法恢复的写按放弃处理。恢复连通后继续有效的 `DELETE`。未完成的回迁由后续命中重新触发。
+1. The new leader restores committed replicas and rebuilds the K index. In automatic mode it probes first. A forced-open breaker stays open.
+2. Resume valid asynchronous `WRITE` operations by querying first. On a confirmed miss, wait for M from the same allocation to remount before retrying. Each `WRITE` carries its recovery deadline, which stays fixed across failover.
+3. Abandon uncommitted synchronous writes and writes that cannot recover before their deadline. Resume valid `DELETE` operations once connectivity returns. Later hits can retrigger unfinished promotions.
 
-## 7. 配置、升级与验收
+## 7. Configuration, upgrades, and acceptance tests
 
-以下为建议新增配置。容量监控沿用现有 DFS 配置，默认高水位 90%、低水位 70%、每 5 秒检查一次。
+Capacity monitoring uses the existing DFS settings. The defaults are a 90% high watermark, a 70% low watermark, and a five-second polling interval.
 
-| 配置 | 默认值 | 生效范围 |
+| Setting | Default | Scope and behavior |
 | --- | --- | --- |
-| `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Master 主备和 Client 统一使用一个 `uint32`，通常无需设置。查、写、读、删、探测和容量选行共用。 |
-| `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client。开启后等待 K 提交。 |
-| `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | Master。下沉与回迁共用的排队及执行中任务数上限。 |
-| `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648`（2 GiB） | Master 限制上述任务的总字节数。mooncake client 限制单次拉取的字节数。两端独立读取，单次额度应能容纳最大对象。 |
-| `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Master。一次 `ExchangeKvcsTasks` 最多返回的任务数。 |
-| `MOONCAKE_KVCS_READ_WINDOW` | `8` | mooncake client。一次批量读取可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
-| `MOONCAKE_KVCS_WRITE_WINDOW` | `8` | mooncake client。一次批量写入可同时下发的 SDK 子批次数，范围 0–256，0 或 1 串行。 |
-| `MOONCAKE_KVCS_GET_WORKERS` | `8` | 每个 KVCS SDK 客户端的 GET worker 数，非负整数，0 使用 SDK 默认值。 |
-| `MOONCAKE_KVCS_SET_WORKERS` | `8` | 每个 KVCS SDK 客户端的 SET worker 数，非负整数，0 使用 SDK 默认值。 |
-| `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | Master。设为 0 关闭回迁。 |
-| `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | Master。命中统计窗口。 |
-| `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | Master。默认关闭熔断，`auto` 自动隔离和恢复，`force_open` 强制隔离。支持运行时切换，主备使用同一配置。 |
+| `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Both masters and all clients use the same `uint32` index for queries, writes, reads, deletes, probes, and capacity statistics. |
+| `MOONCAKE_KVCS_SYNC_WRITE` | `false` | The client waits for K to commit when enabled. |
+| `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | The master limits the combined number of queued and running offload and promotion tasks. |
+| `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648` (2 GiB) | The master limits the total bytes of those tasks. Each mooncake client independently limits the bytes it accepts per poll. The per-poll limit must accommodate the largest object. |
+| `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Maximum tasks the master returns in one `ExchangeKvcsTasks` response. |
+| `MOONCAKE_KVCS_READ_WINDOW` | `8` | Concurrent SDK sub-batches per client batch read. Range 0–256. Both 0 and 1 select serial execution. |
+| `MOONCAKE_KVCS_WRITE_WINDOW` | `8` | Concurrent SDK sub-batches per client batch write. Range 0–256. Both 0 and 1 select serial execution. |
+| `MOONCAKE_KVCS_GET_WORKERS` | `8` | GET workers per KVCS SDK client. Accepts nonnegative integers. Zero selects the SDK default. |
+| `MOONCAKE_KVCS_SET_WORKERS` | `8` | SET workers per KVCS SDK client. Accepts nonnegative integers. Zero selects the SDK default. |
+| `MOONCAKE_KVCS_PROMOTION_THRESHOLD` | `2` | The master promotes an object after this many hits within the window. Zero disables promotion. |
+| `MOONCAKE_KVCS_PROMOTION_WINDOW_SEC` | `60` | The master's hit-counting window in seconds. |
+| `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | `off` disables the breaker, `auto` enables automatic isolation and recovery, and `force_open` isolates KVCS. Both masters use the same setting. The mode can change at runtime. |
 
-任务总数、总字节数和每批任务数在初始化时读取，环境变量接受十进制正整数（uint64）。零或非法值会告警并使用默认值。Master 的 `--kvcs_max_pending_tasks`、`--kvcs_max_pending_bytes`、`--kvcs_max_tasks_per_batch` 设为正值时优先于对应的环境变量。为减少突发写入时跳过的下沉任务，默认队列从 4,096 个任务、512 MiB 扩大到 16,384 个任务、2 GiB。积压期间可能占用更多源内存。
+The limits on pending tasks, pending bytes, and tasks per batch are read at initialization. The environment variables accept positive decimal `uint64` values. Zero or invalid values trigger a warning and fall back to defaults. Positive master flags `--kvcs_max_pending_tasks`, `--kvcs_max_pending_bytes`, and `--kvcs_max_tasks_per_batch` take precedence over their environment variables. Raising the default queue limits from 4,096 tasks and 512 MiB to 16,384 tasks and 2 GiB reduces skipped offloads during write bursts. A backlog may hold more source memory.
 
-读写请求按 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` 拆分，任一子批次完成后立即补发。一次 `BatchGet` 或 `BatchPut` 内的子批次共用截止时间，排队时间也计入超时。只有一个子批次或读取目标内存重叠时串行执行。写窗口只作用于写前查询确认缺失的对象。
+`MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` determines how reads and writes split into sub-batches. As soon as one sub-batch completes, the client submits the next. All sub-batches in a `BatchGet` or `BatchPut` share a deadline that includes queue time. A single sub-batch or overlapping read destinations force serial execution. The write window applies only to objects confirmed missing by the pre-write query.
 
-读写窗口各用独立线程池。为让 SDK 并行处理已提交的子批次，GET 和 SET worker 默认数均从 1 增至 8，线程数和共享内存需求随之增加。两项均设为 1 可恢复原来的 worker 数量。
+Read and write windows use separate thread pools. To let the SDK process concurrent sub-batches, the default GET and SET worker counts each increase from one to eight. This increases thread and shared memory requirements. Set both counts to one to restore the previous worker counts.
 
-Master 主备和 Client 在 KVCS 初始化时共用同一挂载点索引解析函数。未设置取 0，非法值返回 `INVALID_PARAMS`，KVCS 初始化失败。
+Both masters and all clients use the same mountpoint index parser during KVCS initialization. An unset index defaults to 0. An invalid value fails initialization with `INVALID_PARAMS`.
 
-用单个 `uint32_t` 替代 `KvcsEfcTarget`，移除[挂载点 JSON 和 YAML 解析](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_efc_target.cpp#L12-L45)，保留 EFC socket 配置。[Driver](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L395-L403) 和[容量查询](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capacity_provider.cpp#L21-L38) 均接受 0。目标日志和容量匹配只用索引，移除 `mountpoint_id` 参数。
+A single `uint32_t` replaces `KvcsEfcTarget`. The change removes [JSON and YAML mountpoint parsing](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_efc_target.cpp#L12-L45) and preserves the EFC socket setting. The [driver](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capi_driver.cpp#L395-L403) and [capacity query](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_capacity_provider.cpp#L21-L38) both accept 0. Target logs and capacity matching use the index alone. The `mountpoint_id` parameter is removed.
 
-升级时如需沿用非零索引，显式设置原值。同一存储目标沿用 `mc1`，无需迁移数据。主备和 Client 均支持新协议与日志后再启用。旧 Client 仍可能写前删除，不可混用。写入新日志后不能直接回滚到旧 Master。
+To retain a nonzero index during an upgrade, set it explicitly. Keeping the same target and `mc1` format requires no data migration. Enable tiering only after both masters and all clients support the new protocol and log format. Older clients may delete objects before writing, so mixed deployments are unsafe. Once the new log format has been written, a direct rollback to an older master is unsupported.
 
-| 验收场景 | 必须观察到的结果 |
+| Acceptance scenario | Required result |
 | --- | --- |
-| 不设索引、显式设 0、指定非零索引 | 前两者均用 0，水位只取全池汇总。非零值原样传给 SDK 并用于选行。缺行时暂停水位淘汰。 |
-| 批量中同时有已存在、缺失和查询失败的 key | 只有缺失项进入写请求，写前删除次数为零。超时重试、并发冲突不重复发布。 |
-| 延迟 KVCS、队列饱和、重启全部 Client | 异步 Put 不等待 KVCS，同步写不降级。已提交 K 可读，任务引用最终释放。 |
-| 分别压满两层，再并发读取热点 K | 两层独立回收，仅有 K 也可淘汰。同一轮命中只触发一次回迁，后续命中 M。 |
-| 同时写入普通 key 和仅设 DFS soft-pin 的重要 key | 重要 key 的 M 可淘汰，K 优先保留。读、回迁和切主不延长 TTL，到期后恢复普通优先级。 |
-| 同名重建后旧删除才完成 | 旧任务不再重试，旧回调不能修改当前元数据。若 K 实际丢失，保留 M 或返回 miss，禁止再次物理删除。 |
-| 自动熔断、强制隔离及恢复 | 单点不影响健康节点。全局隔离无误删，空闲 Client 持旧描述符也不访问 K，恢复不扫描补写。 |
-| 在写入、发布、删除的持久化边界切主，注入迟到回调 | 旧请求无法提交或撤销新分配，未完成清理可从快照和 OpLog 恢复。 |
-| 关闭 KVCS 或压满 KVCS 队列 | 非 KVCS 读写、SSD 下沉、普通 DFS、COPY/MOVE、节点下线和 HA 回归通过。 |
+| Leave the mountpoint index unset, set it to 0, then specify a nonzero value. | The first two cases use only the pool-wide aggregate. The SDK receives the nonzero index unchanged and the manager selects its row. A missing row suspends watermark eviction. |
+| Mix existing keys, missing keys, and failed queries in one batch. | Only missing keys are written. The pre-write delete count stays at zero. Timeout retries and concurrent conflicts never publish a replica twice. |
+| Delay KVCS, saturate the queue, and restart all clients. | Asynchronous `Put` returns without waiting for KVCS. Synchronous writes never fall back to memory alone. Committed K replicas remain readable. Task references are eventually released. |
+| Fill each tier independently, then read a hot K concurrently. | Each tier reclaims space independently. A K-only entry is evictable. Concurrent hits in the same round trigger one promotion, and subsequent reads hit M. |
+| Write ordinary keys alongside important keys with only a DFS soft pin. | An important key's M remains evictable while K gets priority for retention. Reads, promotion, and failover leave its expiration time unchanged. Normal priority resumes at expiry. |
+| Complete an old delete after recreating a key. | The old task stops retrying and its callback cannot change the new metadata. A confirmed loss of K preserves M or returns a miss without issuing another physical delete. |
+| Exercise automatic isolation, forced isolation, and recovery. | A single failed node leaves healthy nodes usable. Global isolation avoids erroneous deletes and prevents idle clients from using cached descriptors to access K. Recovery performs no backfill scan. |
+| Fail over at the durability boundaries for writes, publication, and deletion. Inject late callbacks. | Old requests cannot commit or revoke new allocations. Snapshots and the OpLog restore pending cleanup. |
+| Disable KVCS or saturate its queue. | Non-KVCS reads and writes, SSD offload, regular DFS, `COPY`, `MOVE`, node departure, and HA regression tests pass. |
 
-监控查询跳过写入数、实际写入量、积压字节和最长等待时间、降级次数、回迁与淘汰结果、熔断状态、探测结果和待删除量。
+Monitor writes skipped after a query hit, actual write volume, pending bytes, maximum queue wait, degraded writes, promotions, evictions, breaker state, probe outcomes, and pending deletes.
