@@ -16,6 +16,14 @@
 
 namespace mooncake {
 
+inline ErrorCode KvcsReadTimeout(bool budget_limited, int64_t remaining_ns) {
+    // The SDK ring worker rejects reads with 1 ms or less left.
+    constexpr int64_t kMinWaitNs = 1'000'000;
+    return budget_limited && remaining_ns <= kMinWaitNs
+               ? ErrorCode::KVCS_GET_BUDGET_EXHAUSTED
+               : ErrorCode::RPC_TIMEOUT;
+}
+
 class KvcsBatchWindow {
    public:
     explicit KvcsBatchWindow(size_t width) : width_(width) {}

@@ -377,8 +377,6 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 : DeadlineNs(config_.operation_timeout_ms);
         const bool limited = budget_ns > 0 && budget_ns < sdk_deadline;
         const auto deadline = limited ? budget_ns : sdk_deadline;
-        const auto timeout = limited ? ErrorCode::KVCS_GET_BUDGET_EXHAUSTED
-                                     : ErrorCode::RPC_TIMEOUT;
         KvcsIoResults results(requests.size());
         auto valid_indices = CollectValidIndices(
             requests,
@@ -407,10 +405,11 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 capacities.data(), statuses.data(), lengths.data(), deadline,
                 &options_);
             // Classify each completion before waiting for slower sub-batches.
-            const bool expired = limited && SteadyClockNs() >= deadline;
+            const auto remaining_ns = deadline - SteadyClockNs();
             auto read_error = [&](ErrorCode error) {
-                return expired && error == ErrorCode::RPC_TIMEOUT ? timeout
-                                                                  : error;
+                return error == ErrorCode::RPC_TIMEOUT
+                           ? KvcsReadTimeout(limited, remaining_ns)
+                           : error;
             };
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
@@ -439,7 +438,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             }
         };
         read_window_.Run(requests, valid_indices, config_.max_keys_per_batch,
-                         deadline, results, fetch, timeout);
+                         deadline, results, fetch, KvcsReadTimeout(limited, 0));
         return results;
     }
 

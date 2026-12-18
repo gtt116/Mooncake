@@ -154,6 +154,15 @@ KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
 }
 
+TEST(KvcsBatchWindowTest, ForegroundTimeoutIncludesSdkMinimumWait) {
+    EXPECT_EQ(KvcsReadTimeout(true, 1'000'001), ErrorCode::RPC_TIMEOUT);
+    EXPECT_EQ(KvcsReadTimeout(true, 1'000'000),
+              ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
+    EXPECT_EQ(KvcsReadTimeout(true, -1), ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
+    EXPECT_EQ(KvcsReadTimeout(false, 1'000'000), ErrorCode::RPC_TIMEOUT);
+    EXPECT_EQ(KvcsReadTimeout(false, 0), ErrorCode::RPC_TIMEOUT);
+}
+
 TEST(KvcsBatchWindowTest, ReadAndWriteRespectWidthAndSharedDeadline) {
     using namespace std::chrono_literals;
     const std::array<size_t, 10> indices{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};

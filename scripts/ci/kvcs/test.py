@@ -557,6 +557,30 @@ def get_timeout() -> None:
         for key in cold:
             assert put("put_mixed", key, 0, 1) == "K"
     assert wait(lambda: location(encoded(cold[0]))) == "efc-b"
+
+    def check_healthy(read: Callable[..., str | bool | None], marker: str) -> None:
+        # The offload completes only after the worker reports the timeouts.
+        assert read("put", marker, 1, 0) in ("M", "KM")
+        wait(lambda: read("state", marker) == "KM", 5)
+        assert read("state", cold[0]) == "K"
+
+    # A single SDK batch can hit the 1 ms ring guard before any disk I/O.
+    with peer(
+        "a",
+        32,
+        MOONCAKE_KVCS_GET_TIMEOUT_MS=1,
+        MOONCAKE_KVCS_MAX_KEYS_PER_BATCH=len(cold),
+    ) as read:
+        hot = PROJECT + "-short"
+        assert read("put_mixed", hot, 1, 1) == "KM"
+        read("mode", "auto")
+        read("timeout", [hot, *cold])
+        check_healthy(read, hot + "-marker")
+        assert not gets("a", cold[0])
+        assert b"KVCS isolated=1" not in compose("logs", "a")
+        read("mode", "off")
+        print("PASS 1 ms foreground budget without isolation or EFC reads", flush=True)
+
     for cause, budget, operation in (("foreground", 200, 3000), ("sdk", 3000, 200)):
         hot = PROJECT + "-" + cause
         with peer(
@@ -576,11 +600,7 @@ def get_timeout() -> None:
             assert 0.15 <= elapsed < 2, elapsed
             wait(lambda: gets("a", cold[1]) > before)
             if cause == "foreground":
-                # This offload can complete only after the worker reports the timeouts.
-                marker = PROJECT + "-marker"
-                assert read("put", marker, 1, 0) in ("M", "KM")
-                wait(lambda: read("state", marker) == "KM", 5)
-                assert read("state", cold[0]) == "K"
+                check_healthy(read, PROJECT + "-marker")
                 read("mixed", [hot, *cold])
             else:
                 wait(lambda: not read("state", cold[0]), 5)
