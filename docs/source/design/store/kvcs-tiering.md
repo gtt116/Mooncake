@@ -148,6 +148,7 @@ Capacity monitoring uses the existing DFS settings. The defaults are a 90% high 
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Both masters and all clients use the same `uint32` index for queries, writes, reads, deletes, probes, and capacity statistics. |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | The client waits for K to commit when enabled. |
+| `MOONCAKE_KVCS_PARALLEL_GET` | `true` | For mixed hits in `batch_get_into_multi_buffers`, the client reads M and K in parallel. Set to `false` to finish reading M before starting K. |
 | `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | The master limits the combined number of queued and running offload and promotion tasks. |
 | `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648` (2 GiB) | The master limits the total bytes of those tasks. Each mooncake client independently limits the bytes it accepts per poll. The per-poll limit must accommodate the largest object. |
 | `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Maximum tasks the master returns in one `ExchangeKvcsTasks` response. |

@@ -569,7 +569,8 @@ def groups(stages):
     )
     test(
         "dfs_sync_client",
-        "*.WorkerHonors* *.SyncSwitch* *.CloseUnmounts* *.CloseDrains*",
+        "*.WorkerHonors* *.SyncSwitch* *.CloseUnmounts* *.CloseDrains* "
+        "ParallelGet/KvcsMultiBufferGetTest.*",
     )
     departure()
     test = group(4, "eviction and promotion")

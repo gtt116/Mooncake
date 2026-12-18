@@ -34,6 +34,7 @@ object to DRAM while keeping DFS.
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | All processes, one unsigned 32-bit index |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | Client |
+| `MOONCAKE_KVCS_PARALLEL_GET` | `true` | Client, overlap MEMORY transfers with KVCS reads in `batch_get_into_multi_buffers`. Set to `false` to finish MEMORY first. |
 | `MOONCAKE_KVCS_MAX_PENDING_TASKS` | 16384 | Master, queued and dispatched offloads and promotions |
 | `MOONCAKE_KVCS_MAX_PENDING_BYTES` | 2147483648 (2 GiB) | Master, total pending bytes. Client, byte credit per poll |
 | `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | 32 | Master, tasks returned by one poll |

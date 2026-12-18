@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -354,6 +355,61 @@ class KvcsTieringClientTest : public DfsSyncClientTest {
         return false;
     }
 };
+
+class KvcsMultiBufferGetTest
+    : public KvcsTieringClientTest,
+      public ::testing::WithParamInterface<const char*> {
+   protected:
+    void SetUp() override {
+        SetEnv("MC_STORE_CLIENT_METRIC", "1");
+        SetEnv("MOONCAKE_KVCS_PARALLEL_GET", GetParam());
+        if (!*GetParam()) unsetenv("MOONCAKE_KVCS_PARALLEL_GET");
+        KvcsTieringClientTest::SetUp();
+    }
+};
+
+TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
+    std::vector<std::string> values{"abcd", "1234"};
+    auto src = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("hot", src[0], DfsConfig()));
+    ASSERT_TRUE(writer_->Put("cold", src[1], DfsOnlyConfig()));
+    RealClient store;
+    store.client_ = writer_;
+    auto allocator = ClientBufferAllocator::create(1 << 20);
+    ASSERT_TRUE(allocator);
+    ASSERT_TRUE(writer_->RegisterLocalMemory(
+        allocator->getBase(), allocator->size(), kWildcardLocation, false));
+    store.client_buffer_allocator_ = allocator;
+    const std::vector<std::string> keys{"cold", "hot", "hot", "cold"};
+    auto buffer = allocator->allocate(16);
+    ASSERT_TRUE(buffer);
+    std::span<char> dst(static_cast<char*>(buffer->ptr()), 16);
+    std::vector<std::vector<void*>> buffers;
+    for (size_t i = 0; i < keys.size(); ++i)
+        buffers.push_back({dst.data() + i * 2, dst.data() + 8 + i * 2});
+    const std::vector<std::vector<size_t>> sizes(keys.size(), {2, 2});
+    ASSERT_EQ(store.batch_get_into_multi_buffers(keys, buffers, sizes, false),
+              (std::vector<int>{4, 4, 4, 4}));
+    EXPECT_EQ(std::string(dst.data(), dst.size()), "12abab1234cdcd34");
+    EXPECT_EQ(disk_->reads.load(), 1);
+    const auto summary = writer_->GetSummaryMetrics();
+    ASSERT_TRUE(summary);
+    const bool serial = std::string_view(GetParam()) == "false";
+    EXPECT_NE(
+        summary->find(serial ? "Batch Get: count=2" : "Batch Get: count=1"),
+        std::string::npos)
+        << *summary;
+
+    std::memset(dst.data(), '?', dst.size());
+    disk_->timeout = true;
+    const int timeout = toInt(ErrorCode::RPC_TIMEOUT);
+    EXPECT_EQ(store.batch_get_into_multi_buffers(keys, buffers, sizes, false),
+              (std::vector<int>{timeout, 4, 4, timeout}));
+    EXPECT_EQ(std::string(dst.data(), dst.size()), "??abab????cdcd??");
+}
+
+INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,
+                         ::testing::Values("", "true", "false"));
 
 TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
     std::string key = "cache", value(4096, 'a');

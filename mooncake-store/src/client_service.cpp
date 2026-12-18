@@ -4546,6 +4546,10 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
 }
 
+bool Client::ParallelKvcsGet() const {
+    return kvcs_worker_ && kvcs_worker_->ParallelGet();
+}
+
 void Client::StopKvcsWorker() { kvcs_worker_.reset(); }
 
 void Client::SetDfsStorageBackend(

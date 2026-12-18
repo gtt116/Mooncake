@@ -57,6 +57,8 @@ KvcsWorker::KvcsWorker(Client& owner)
     : owner_(owner),
       sync_(Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_SYNC_WRITE,
                             false)),
+      parallel_get_(Environ::ReadOr(
+          KvcsEnvironmentVariables::MOONCAKE_KVCS_PARALLEL_GET, true)),
       thread_() {
     KvcsExchange initial;
     initial.node = owner_.host_id_;
