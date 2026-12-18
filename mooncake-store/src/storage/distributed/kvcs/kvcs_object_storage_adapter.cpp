@@ -194,6 +194,12 @@ tl::expected<size_t, ErrorCode> KvcsObjectStorageAdapter::Get(
 
 std::vector<tl::expected<size_t, ErrorCode>> KvcsObjectStorageAdapter::GetBatch(
     const std::vector<ObjectGetRequest>& requests) {
+    return GetBatchWithDeadline(requests, 0);
+}
+
+std::vector<tl::expected<size_t, ErrorCode>>
+KvcsObjectStorageAdapter::GetBatchWithDeadline(
+    const std::vector<ObjectGetRequest>& requests, int64_t deadline_ns) {
     if (!initialized_)
         return Errors<size_t>(requests.size(), ErrorCode::INTERNAL_ERROR);
     std::vector<tl::expected<size_t, ErrorCode>> results(requests.size());
@@ -215,7 +221,8 @@ std::vector<tl::expected<size_t, ErrorCode>> KvcsObjectStorageAdapter::GetBatch(
         get_indices.push_back(i);
     }
     RunKvcsBatch<size_t>(
-        get_indices, results, [&] { return driver_->BatchGet(gets); },
+        get_indices, results,
+        [&] { return driver_->BatchGet(gets, deadline_ns); },
         [&](auto result,
             size_t request_index) -> tl::expected<size_t, ErrorCode> {
             if (!result) return tl::make_unexpected(result.error());

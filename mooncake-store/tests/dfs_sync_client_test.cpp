@@ -95,11 +95,12 @@ class TestDiskDriver final : public KvcsDriver {
         }
         return out;
     }
-    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
+                           int64_t deadline_ns) override {
         reads += requests.size();
-        if (timeout)
-            return KvcsIoResults(requests.size(),
-                                 tl::unexpected(ErrorCode::RPC_TIMEOUT));
+        last_deadline_ns = deadline_ns;
+        if (auto error = get_error.load(); error != ErrorCode::OK)
+            return KvcsIoResults(requests.size(), tl::unexpected(error));
         std::lock_guard lock(mutex_);
         KvcsIoResults out(requests.size());
         for (size_t i = 0; i < requests.size(); ++i) {
@@ -122,7 +123,8 @@ class TestDiskDriver final : public KvcsDriver {
         return KvcsIoResults(keys.size());
     }
     std::atomic<int> reads = 0;
-    std::atomic<bool> timeout = false;
+    std::atomic<int64_t> last_deadline_ns = 0;
+    std::atomic<ErrorCode> get_error = ErrorCode::OK;
     std::atomic<int> puts = 0;
     std::atomic<int> deletes = 0;
     std::atomic<int> query_errors = 0;
@@ -401,7 +403,7 @@ TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
         << *summary;
 
     std::memset(dst.data(), '?', dst.size());
-    disk_->timeout = true;
+    disk_->get_error = ErrorCode::KVCS_GET_BUDGET_EXHAUSTED;
     const int timeout = toInt(ErrorCode::RPC_TIMEOUT);
     EXPECT_EQ(store.batch_get_into_multi_buffers(keys, buffers, sizes, false),
               (std::vector<int>{timeout, 4, 4, timeout}));
@@ -410,6 +412,82 @@ TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
 
 INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,
                          ::testing::Values("", "true", "false"));
+
+TEST_F(KvcsTieringClientTest, ForegroundDeadlineUsesBudgetAndEarliestLease) {
+    using namespace std::chrono;
+    SetEnv("MOONCAKE_KVCS_GET_TIMEOUT_MS", "500");
+    writer_->SetDfsStorageBackend(backend_);
+    std::vector<std::string> keys{"a", "b"}, values{"aa", "bb"};
+    auto src = MakeSlices(values);
+    for (size_t i = 0; i < keys.size(); ++i)
+        ASSERT_TRUE(writer_->Put(keys[i], src[i], DfsOnlyConfig()));
+    auto a = QueryDfsOnly("a"), b = QueryDfsOnly("b");
+    ASSERT_TRUE(a && b);
+    std::array<char, 4> data{};
+    std::unordered_map<std::string, std::vector<Slice>> dst{
+        {"a", {{data.data(), 2}}}, {"b", {{data.data() + 2, 2}}}};
+    const auto start = steady_clock::now();
+    QueryResult long_lease({a->replicas.front()}, start + seconds(5),
+                           a->object_checksum);
+    QueryResult short_lease({b->replicas.front()}, start + milliseconds(300),
+                            b->object_checksum);
+    auto ns = [](auto t) {
+        return duration_cast<nanoseconds>(t.time_since_epoch()).count();
+    };
+    auto mixed = writer_->BatchGet(keys, {long_lease, short_lease}, dst);
+    ASSERT_TRUE(mixed[0] && mixed[1]);
+    EXPECT_EQ(disk_->last_deadline_ns,
+              ns(short_lease.lease_timeout - milliseconds(10)));
+
+    QueryResult expired({b->replicas.front()}, start, b->object_checksum);
+    const auto before = steady_clock::now();
+    auto partial = writer_->BatchGet(keys, {long_lease, expired}, dst);
+    ASSERT_TRUE(partial[0]);
+    ASSERT_FALSE(partial[1]);
+    EXPECT_EQ(partial[1].error(), ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(disk_->reads, 3);
+    EXPECT_GE(disk_->last_deadline_ns, ns(before + milliseconds(500)));
+    EXPECT_LE(disk_->last_deadline_ns,
+              ns(steady_clock::now() + milliseconds(500)));
+    ExpectDfsValue("a", values[0]);
+    EXPECT_EQ(disk_->last_deadline_ns, 0);
+}
+
+TEST_F(KvcsTieringClientTest, ForegroundBudgetDoesNotTripAutoBreaker) {
+    ASSERT_TRUE(master_.service()->SetKvcsCircuitBreaker(KvcsMode::Auto));
+    const std::string key = "cold";
+    std::string value(4096, 'v'), out(value.size(), 'x');
+    std::vector<Slice> src{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put(key, src, DfsOnlyConfig()));
+    std::unordered_map<std::string, std::vector<Slice>> dst{
+        {key, {{out.data(), out.size()}}}};
+    auto q = QueryDfsOnly(key);
+    ASSERT_TRUE(q);
+    auto timeouts = [&](ErrorCode cause) {
+        disk_->get_error = cause;
+        for (int i = 0; i < 20; ++i) {
+            auto results = writer_->BatchGet({key}, {*q}, dst);
+            ASSERT_FALSE(results[0]);
+            EXPECT_EQ(results[0].error(), ErrorCode::RPC_TIMEOUT);
+        }
+        disk_->get_error = ErrorCode::OK;
+    };
+    timeouts(ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
+    // Promotion proves the master processed the worker's preceding reports.
+    ExpectDfsOnlyValue(key, value);
+    ExpectDfsOnlyValue(key, value);
+    ASSERT_TRUE(Eventually([&] {
+        auto replicas = writer_->Query(key);
+        return replicas && replicas->replicas.size() == 2;
+    }));
+    EXPECT_EQ(disk_->last_deadline_ns, 0);
+    timeouts(ErrorCode::RPC_TIMEOUT);
+    EXPECT_TRUE(Eventually([&] {
+        auto replicas = writer_->Query(key);
+        return replicas && replicas->replicas.size() == 1 &&
+               replicas->replicas.front().is_memory_replica();
+    }));
+}
 
 TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
     std::string key = "cache", value(4096, 'a');
@@ -555,10 +633,10 @@ TEST_F(KvcsTieringClientTest,
     ASSERT_TRUE(writer_->Put(key, data, DfsOnlyConfig()));
     auto cached = QueryDfsOnly(key);
     ASSERT_TRUE(cached);
-    disk_->timeout = true;
+    disk_->get_error = ErrorCode::RPC_TIMEOUT;
     EXPECT_FALSE(writer_->Get(key, *cached, read));
     EXPECT_GT(disk_->reads, 0);
-    disk_->timeout = false;
+    disk_->get_error = ErrorCode::OK;
     ASSERT_TRUE(QueryDfsOnly(key));
     ASSERT_TRUE(writer_->Get(key, *cached, read));
     ASSERT_EQ(output, value);

@@ -585,7 +585,7 @@ def groups(stages):
     reconcile()
     test = group(7, "circuit breaker")
     test("master_service", "*.KvcsAuto* *.KvcsForceOpen* *.KvcsTwoNodes*")
-    test("dfs_sync_client", "*.TimeoutPreserves*")
+    test("dfs_sync_client", "*.TimeoutPreserves* KvcsTieringClientTest.Foreground*")
     breaker()
     test = group(8, "HA and OpLog")
     test("master_service", "*.KvcsRecovers* *.KvcsStandbyRestore* *.KvcsStorageMode*")

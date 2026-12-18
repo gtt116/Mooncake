@@ -74,7 +74,8 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
-    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
+                           int64_t) override {
         KvcsIoResults results;
         for (const auto& request : requests) {
             auto it = values_.find(request.logical_key);
@@ -606,6 +607,17 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
     EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(results[3].error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(output, (std::array<char, 6>{'a', 0, 'c', 0, 'e', 'f'}));
+
+    output.fill(0);
+    const auto expired = adapter.GetBatchWithDeadline(gets, 1);
+    ASSERT_EQ(expired.size(), gets.size());
+    for (size_t i = 0; i < expired.size(); ++i) {
+        ASSERT_FALSE(expired[i]);
+        EXPECT_EQ(expired[i].error(),
+                  i == 1 ? ErrorCode::INVALID_PARAMS
+                         : ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
+        EXPECT_EQ(output[i], 0);
+    }
 }
 
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
