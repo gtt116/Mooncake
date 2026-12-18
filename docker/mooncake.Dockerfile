@@ -5,8 +5,11 @@
 ###############################################################################
 ARG CUDA_VERSION=13.0.3
 ARG UBUNTU_VERSION=22.04
+ARG CUDA_IMAGE=nvidia/cuda
+ARG WITH_KVCS=0
+ARG KVCS_VERSION=0.6.0
 
-FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS builder
+FROM ${CUDA_IMAGE}:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -49,11 +52,16 @@ RUN apt-get update && \
     apt-get purge -y --auto-remove software-properties-common && \
     rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
-COPY . /workspace
+ARG WITH_KVCS
+ARG KVCS_VERSION
+RUN --mount=type=bind,source=docker/install-kvcs.sh,target=/tmp/install-kvcs.sh \
+    if [ "$WITH_KVCS" = 1 ]; then bash /tmp/install-kvcs.sh "$KVCS_VERSION" dev; fi
 
-# Install Mooncake dependencies (submodules, Go, etc.)
-RUN bash dependencies.sh -y
+WORKDIR /workspace
+COPY dependencies.sh ./
+RUN bash dependencies.sh -y --skip-submodules
+COPY . /workspace
+RUN if [ ! -f extern/pybind11/CMakeLists.txt ]; then git submodule update --init --recursive; fi
 
 # Configure and build the wheel in one layer, then remove build/ only after
 # auditwheel has resolved libraries from it. The large intermediate tree is
@@ -90,7 +98,7 @@ RUN mkdir -p build && \
 ###############################################################################
 # Stage 2: install the freshly built wheel into a runtime image
 ###############################################################################
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
+FROM ${CUDA_IMAGE}:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -124,7 +132,14 @@ RUN apt-get update && \
     python${PYTHON_VERSION} -m pip install --no-cache-dir "torch==${TORCH_VERSION}" && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
     update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
-    apt-get purge -y --auto-remove software-properties-common curl && \
+    apt-get purge -y --auto-remove software-properties-common && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG WITH_KVCS
+ARG KVCS_VERSION
+RUN --mount=type=bind,source=docker/install-kvcs.sh,target=/tmp/install-kvcs.sh \
+    if [ "$WITH_KVCS" = 1 ]; then bash /tmp/install-kvcs.sh "$KVCS_VERSION"; fi && \
+    apt-get purge -y --auto-remove curl && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy wheels produced in builder stage and install them via pip

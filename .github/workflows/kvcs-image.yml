@@ -1,0 +1,88 @@
+name: KVCS Mooncake image
+
+on:
+  push:
+    branches: ['kvcs/*']
+  pull_request:
+    branches: ['kvcs/*']
+    paths:
+      - .github/workflows/kvcs-image.yml
+      - docker/mooncake.Dockerfile
+      - docker/build-mooncake.sh
+      - docker/install-kvcs.sh
+      - dependencies.sh
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/kvcs/mooncake
+  KVCS_VERSION: '0.6.0'
+
+jobs:
+  build:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: X64
+          - arch: arm64
+            runner: ARM64
+    runs-on: [self-hosted, Linux, "${{ matrix.runner }}"]
+    timeout-minutes: 180
+    env:
+      BUILD_TAG: build-${{ github.run_id }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and verify the native image
+        env:
+          BUILD_JOBS: 16
+        run: |
+          bash docker/build-mooncake.sh "$IMAGE:$BUILD_TAG"
+          docker image inspect "$IMAGE:$BUILD_TAG" | jq -e '
+            .[0] | .Os == "linux" and .Architecture == "${{ matrix.arch }}" and
+            .Config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA and
+            .Config.Labels["io.kvcachestore.sdk.version"] == env.KVCS_VERSION and
+            (.Config.Labels["org.opencontainers.image.created"] | fromdateiso8601 > 0)'
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the verified image
+        if: github.event_name == 'push'
+        run: docker push "$IMAGE:$BUILD_TAG"
+      - name: Remove the local tag
+        if: always()
+        run: docker image rm "$IMAGE:$BUILD_TAG" || true
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify the multi-architecture image
+        shell: bash
+        run: |
+          tag="$IMAGE:${GITHUB_REF_NAME#kvcs/}-${GITHUB_SHA:0:12}"
+          images=("$IMAGE:build-$GITHUB_RUN_ID-amd64" "$IMAGE:build-$GITHUB_RUN_ID-arm64")
+          check_platforms() {
+            jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+          }
+          docker buildx imagetools create --dry-run "${images[@]}" | check_platforms
+          docker buildx imagetools create --tag "$tag" "${images[@]}"
+          docker buildx imagetools inspect --raw "$tag" | check_platforms
+          docker buildx imagetools inspect "$tag" | tee -a "$GITHUB_STEP_SUMMARY"
