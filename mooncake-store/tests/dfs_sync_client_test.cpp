@@ -368,6 +368,15 @@ class KvcsMultiBufferGetTest
         if (!*GetParam()) unsetenv("MOONCAKE_KVCS_PARALLEL_GET");
         KvcsTieringClientTest::SetUp();
     }
+
+    void InitStore(RealClient& store) {
+        store.client_ = writer_;
+        auto allocator = ClientBufferAllocator::create(1 << 20);
+        ASSERT_TRUE(allocator);
+        ASSERT_TRUE(writer_->RegisterLocalMemory(
+            allocator->getBase(), allocator->size(), kWildcardLocation, false));
+        store.client_buffer_allocator_ = allocator;
+    }
 };
 
 TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
@@ -376,14 +385,9 @@ TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
     ASSERT_TRUE(writer_->Put("hot", src[0], DfsConfig()));
     ASSERT_TRUE(writer_->Put("cold", src[1], DfsOnlyConfig()));
     RealClient store;
-    store.client_ = writer_;
-    auto allocator = ClientBufferAllocator::create(1 << 20);
-    ASSERT_TRUE(allocator);
-    ASSERT_TRUE(writer_->RegisterLocalMemory(
-        allocator->getBase(), allocator->size(), kWildcardLocation, false));
-    store.client_buffer_allocator_ = allocator;
+    ASSERT_NO_FATAL_FAILURE(InitStore(store));
     const std::vector<std::string> keys{"cold", "hot", "hot", "cold"};
-    auto buffer = allocator->allocate(16);
+    auto buffer = store.allocate_client_buffer(16);
     ASSERT_TRUE(buffer);
     std::span<char> dst(static_cast<char*>(buffer->ptr()), 16);
     std::vector<std::vector<void*>> buffers;
@@ -408,6 +412,41 @@ TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
     EXPECT_EQ(store.batch_get_into_multi_buffers(keys, buffers, sizes, false),
               (std::vector<int>{timeout, 4, 4, timeout}));
     EXPECT_EQ(std::string(dst.data(), dst.size()), "??abab????cdcd??");
+}
+
+TEST_P(KvcsMultiBufferGetTest, DuplicateKeyPromotedDuringBatchQuery) {
+    struct PromotingClient : RealClient {
+        std::vector<tl::expected<QueryResult, ErrorCode>> snapshots;
+        decltype(snapshots) batch_query(
+            const std::vector<std::string>&) override {
+            return snapshots;
+        }
+    } store;
+    ASSERT_NO_FATAL_FAILURE(InitStore(store));
+    std::string value = "abcd";
+    std::vector<Slice> src{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put("key", src, DfsConfig()));
+    // Only the second lookup sees the promoted MEMORY replica.
+    store.snapshots.push_back(QueryDfsOnly("key"));
+    store.snapshots.push_back(writer_->Query("key"));
+    ASSERT_TRUE(store.snapshots[0] && store.snapshots[1]);
+    ASSERT_EQ(store.snapshots[1]->replicas.size(), 2u);
+
+    auto buffer = store.allocate_client_buffer(8);
+    ASSERT_TRUE(buffer);
+    auto* dst = static_cast<char*>(buffer->ptr());
+    auto read = [&] {
+        std::memset(dst, '?', 8);
+        return store.batch_get_into_multi_buffers(
+            {"key", "key"}, {{dst}, {dst + 4}}, {{4}, {4}}, false);
+    };
+    EXPECT_EQ(read(), (std::vector<int>{4, 4}));
+    EXPECT_EQ(std::string_view(dst, 8), "abcdabcd");
+    EXPECT_EQ(disk_->reads, 1);
+
+    disk_->get_error = ErrorCode::KVCS_GET_BUDGET_EXHAUSTED;
+    EXPECT_EQ(read(), (std::vector<int>{toInt(ErrorCode::RPC_TIMEOUT), 4}));
+    EXPECT_EQ(std::string_view(dst, 8), "????abcd");
 }
 
 INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,

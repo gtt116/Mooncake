@@ -8543,7 +8543,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
     // Query metadata for all keys
-    const auto query_results = client_->BatchQuery(keys);
+    const auto query_results = batch_query(keys);
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -8716,6 +8716,11 @@ RealClient::batch_get_into_multi_buffers_internal(
             indices.push_back(op.original_index);
         }
         for (auto *op : staged) {
+            // A promotion can change the tier between two lookups of one key.
+            if (!direct.empty() && batch_slices.contains(op->key)) {
+                disk_only.push_back(op);
+                continue;
+            }
             op->temp = client_buffer_allocator_->allocate(op->total_size);
             if (!op->temp) {
                 LOG(ERROR) << "Failed to allocate temp buffer for key: "
