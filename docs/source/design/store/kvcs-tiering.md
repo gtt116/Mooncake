@@ -96,7 +96,7 @@ The master controls KVCS read routing and task scheduling. **Opening the breaker
 | `OPEN` | Suspend KVCS data I/O. Enter `HALF_OPEN` after a 10-second cooldown. When the breaker is forced open, probes only report status. |
 | `HALF_OPEN` | Rotate through nodes. On the same `mountpoint_index` as normal traffic, write a dedicated probe key, read and verify it, then delete it. Each probe has a one-second timeout. Close after three consecutive successful rounds. A failure restarts the cooldown. |
 
-Count timeouts, connection failures, and unavailable services or mountpoints. Exclude ordinary misses, invalid arguments, and insufficient capacity. If a probe write fails solely because the disk is full, verify reads and cleanup first. Retry the write after space becomes available.
+Count SDK timeouts, connection failures, and unavailable services or mountpoints. Exclude ordinary misses, invalid arguments, insufficient capacity, and reads abandoned when the foreground budget expires. If a probe write fails solely because the disk is full, verify reads and cleanup first. Retry the write after space becomes available.
 
 | Operation while isolated | Behavior |
 | --- | --- |
@@ -148,6 +148,8 @@ Capacity monitoring uses the existing DFS settings. The defaults are a 90% high 
 | --- | --- | --- |
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Both masters and all clients use the same `uint32` index for queries, writes, reads, deletes, probes, and capacity statistics. |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | The client waits for K to commit when enabled. |
+| `MOONCAKE_KVCS_PARALLEL_GET` | `true` | For mixed hits in `batch_get_into_multi_buffers`, the client reads M and K in parallel. Set to `false` to finish reading M before starting K. |
+| `MOONCAKE_KVCS_GET_TIMEOUT_MS` | `0` | Extra time limit in milliseconds for foreground KVCS batch reads. Zero leaves the read lease and SDK operation timeout in effect. |
 | `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | The master limits the combined number of queued and running offload and promotion tasks. |
 | `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648` (2 GiB) | The master limits the total bytes of those tasks. Each mooncake client independently limits the bytes it accepts per poll. The per-poll limit must accommodate the largest object. |
 | `MOONCAKE_KVCS_MAX_TASKS_PER_BATCH` | `32` | Maximum tasks the master returns in one `ExchangeKvcsTasks` response. |
@@ -160,6 +162,8 @@ Capacity monitoring uses the existing DFS settings. The defaults are a 90% high 
 | `MOONCAKE_KVCS_CIRCUIT_BREAKER` | `off` | `off` disables the breaker, `auto` enables automatic isolation and recovery, and `force_open` isolates KVCS. Both masters use the same setting. The mode can change at runtime. |
 
 The limits on pending tasks, pending bytes, and tasks per batch are read at initialization. The environment variables accept positive decimal `uint64` values. Zero or invalid values trigger a warning and fall back to defaults. Positive master flags `--kvcs_max_pending_tasks`, `--kvcs_max_pending_bytes`, and `--kvcs_max_tasks_per_batch` take precedence over their environment variables. Raising the default queue limits from 4,096 tasks and 512 MiB to 16,384 tasks and 2 GiB reduces skipped offloads during write bursts. A backlog may hold more source memory.
+
+Set both GET options before starting the client. Each foreground `BatchGet` uses the earliest unexpired K lease and reserves 10% of its remaining time for verification, up to 10 ms. The configured GET budget and SDK timeout can shorten this deadline. On expiry, the client stops submitting new sub-batches and waits for outstanding calls to release their buffers. Affected keys return `RPC_TIMEOUT`. The foreground budget does not apply to promotions, probes or writes.
 
 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` determines how reads and writes split into sub-batches. As soon as one sub-batch completes, the client submits the next. All sub-batches in a `BatchGet` or `BatchPut` share a deadline that includes queue time. A single sub-batch or overlapping read destinations force serial execution. The write window applies only to objects confirmed missing by the pre-write query.
 

@@ -141,10 +141,13 @@ ErrorCode ItemError(int status) {
     }
 }
 
-int64_t DeadlineNs(uint64_t timeout_ms) {
+int64_t SteadyClockNs() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    const int64_t ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+
+int64_t DeadlineNs(uint64_t timeout_ms) {
+    const auto ns = SteadyClockNs();
     const uint64_t increment = timeout_ms * 1000000;
     return increment >= static_cast<uint64_t>(INT64_MAX - ns)
                ? INT64_MAX
@@ -363,13 +366,17 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         return results;
     }
 
-    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
+                           int64_t budget_ns) override {
         if (!client_)
             return Errors<KvcsIoResults>(requests.size(),
                                          ErrorCode::INTERNAL_ERROR);
-        const auto deadline = config_.probe_deadline_ns
-                                  ? config_.probe_deadline_ns
-                                  : DeadlineNs(config_.operation_timeout_ms);
+        const auto sdk_deadline =
+            config_.probe_deadline_ns
+                ? config_.probe_deadline_ns
+                : DeadlineNs(config_.operation_timeout_ms);
+        const bool limited = budget_ns > 0 && budget_ns < sdk_deadline;
+        const auto deadline = limited ? budget_ns : sdk_deadline;
         KvcsIoResults results(requests.size());
         auto valid_indices = CollectValidIndices(
             requests,
@@ -397,9 +404,16 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 client_, items.data(), static_cast<int>(count), buffers.data(),
                 capacities.data(), statuses.data(), lengths.data(), deadline,
                 &options_);
+            // Classify each completion before waiting for slower sub-batches.
+            const auto remaining_ns = deadline - SteadyClockNs();
+            auto read_error = [&](ErrorCode error) {
+                return error == ErrorCode::RPC_TIMEOUT
+                           ? KvcsReadTimeout(limited, remaining_ns)
+                           : error;
+            };
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
-                              CallError(call));
+                              read_error(CallError(call)));
                 return;
             }
             for (size_t i = 0; i < count; ++i) {
@@ -412,7 +426,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 }
                 if (statuses[i] < 0) {
                     results[result_index] =
-                        tl::make_unexpected(ItemError(statuses[i]));
+                        tl::make_unexpected(read_error(ItemError(statuses[i])));
                     continue;
                 }
                 if (lengths[i] != request.size) {
@@ -424,7 +438,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             }
         };
         read_window_.Run(requests, valid_indices, config_.max_keys_per_batch,
-                         deadline, results, fetch);
+                         deadline, results, fetch, KvcsReadTimeout(limited, 0));
         return results;
     }
 

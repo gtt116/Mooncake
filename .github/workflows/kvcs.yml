@@ -70,7 +70,7 @@ jobs:
           docker build --build-arg BUILD_BASE=local/mooncake-kvcs-ci:deps \
             -t local/mooncake-kvcs-ci:tests -f Dockerfile ../../..
 
-      - name: Run all nine KVCS test groups
+      - name: Run all nine KVCS groups including mixed GET overlap and timeout isolation
         env:
           KVCS_TEST_IMAGE: local/mooncake-kvcs-ci:tests
         run: python3 -u test.py

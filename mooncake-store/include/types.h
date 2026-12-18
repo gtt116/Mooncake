@@ -435,15 +435,16 @@ enum class ErrorCode : int32_t {
     JOB_NOT_FOUND = -1402,  ///< Job not found.
 
     // DFS errors (Range: -1600 to -1699)
-    DFS_NETWORK_TIMEOUT = -1600,      ///< DFS network timeout.
-    DFS_SERVICE_UNAVAILABLE = -1601,  ///< DFS service unavailable.
-    DFS_QUOTA_EXCEEDED = -1602,       ///< DFS quota exceeded.
-    DFS_PERMISSION_DENIED = -1603,    ///< DFS permission denied.
-    DFS_STALE_HANDLE = -1604,         ///< DFS file handle expired.
-    DFS_PARTIAL_WRITE = -1605,        ///< DFS partial write success.
-    TENANT_QUOTA_EXCEEDED = -1700,    ///< Tenant memory quota exceeded.
-    TENANT_NOT_REGISTERED = -1701,    ///< Tenant has no quota policy.
-    TENANT_NOT_EMPTY = -1702,         ///< Tenant still owns objects or quota.
+    DFS_NETWORK_TIMEOUT = -1600,        ///< DFS network timeout.
+    DFS_SERVICE_UNAVAILABLE = -1601,    ///< DFS service unavailable.
+    DFS_QUOTA_EXCEEDED = -1602,         ///< DFS quota exceeded.
+    DFS_PERMISSION_DENIED = -1603,      ///< DFS permission denied.
+    DFS_STALE_HANDLE = -1604,           ///< DFS file handle expired.
+    DFS_PARTIAL_WRITE = -1605,          ///< DFS partial write success.
+    KVCS_GET_BUDGET_EXHAUSTED = -1606,  ///< Local GET deadline.
+    TENANT_QUOTA_EXCEEDED = -1700,      ///< Tenant memory quota exceeded.
+    TENANT_NOT_REGISTERED = -1701,      ///< Tenant has no quota policy.
+    TENANT_NOT_EMPTY = -1702,           ///< Tenant still owns objects or quota.
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;

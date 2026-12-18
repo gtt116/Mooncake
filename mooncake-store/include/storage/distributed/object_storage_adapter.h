@@ -84,6 +84,13 @@ class ObjectStorageAdapter {
         return results;
     }
 
+    // Absolute steady-clock deadline in ns. Zero keeps the adapter timeout.
+    virtual std::vector<tl::expected<size_t, ErrorCode>> GetBatchWithDeadline(
+        const std::vector<ObjectGetRequest>& requests,
+        int64_t /*deadline_ns*/) {
+        return GetBatch(requests);
+    }
+
     virtual tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) = 0;
 
