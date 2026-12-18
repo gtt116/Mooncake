@@ -1952,14 +1952,15 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     ErrorCode cleanup_error = ErrorCode::OK;
     if (client_) {
+        client_->StopKvcsWorker();
+        if (offload_rpc_server_) {
+            offload_rpc_server_->stop();
+            offload_rpc_server_.reset();
+        }
+        // Drop FileStorage's Client reference so client_.reset() unmounts
+        // segments before their backing memory is freed.
+        file_storage_.reset();
         if (!egm_segment_ptrs_.empty()) {
-            // Callers must quiesce in-flight requests before close. FileStorage
-            // owns a Client reference and workers that access segments.
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            file_storage_.reset();
             for (auto it = egm_segment_ptrs_.rbegin();
                  it != egm_segment_ptrs_.rend(); ++it) {
                 auto &owner = *it;

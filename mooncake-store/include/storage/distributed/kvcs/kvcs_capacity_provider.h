@@ -12,24 +12,21 @@
 namespace mooncake {
 
 class KvcsDriver;
-struct KvcsEfcTarget;
 
 class KvcsCapacityProvider {
    public:
-    KvcsCapacityProvider(uint32_t mountpoint_index, std::string mountpoint_id,
+    KvcsCapacityProvider(uint32_t mountpoint_index,
                          std::unique_ptr<KvcsDriver> driver);
     ~KvcsCapacityProvider();
 
     tl::expected<DfsUsageSnapshot, ErrorCode> GetCapacity();
-    tl::expected<void, ErrorCode> DeleteObject(const std::string& logical_key);
 
    private:
     uint32_t mountpoint_index_;
-    std::string mountpoint_id_;
     std::unique_ptr<KvcsDriver> driver_;
 };
 
 tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
-CreateKvcsCapacityProvider(const KvcsEfcTarget& target);
+CreateKvcsCapacityProvider(uint32_t index);
 
 }  // namespace mooncake

@@ -864,8 +864,8 @@ bool is_default_replicate_config(const ReplicateConfig &config) {
     return config.replica_num == 1 && config.nof_replica_num == 0 &&
            config.dfs_replica_num == 0 &&
            config.soft_pin_action == SoftPinAction::PRESERVE &&
-           !config.soft_pin_ttl_ms.has_value() && !config.with_hard_pin &&
-           config.preferred_segments.empty() &&
+           !config.soft_pin_ttl_ms.has_value() && !config.dfs_soft_pin_ttl_ms &&
+           !config.with_hard_pin && config.preferred_segments.empty() &&
            config.preferred_segment.empty() &&
            !config.prefer_alloc_in_same_node && !config.group_ids.has_value() &&
            !config.session_ids.has_value() &&

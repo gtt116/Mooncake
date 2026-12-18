@@ -66,7 +66,7 @@ namespace mooncake {
 class ShardAllocator;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
-class KvcsCapacityProvider;
+class KvcsManager;
 
 // Forward declarations
 class AllocationStrategy;
@@ -119,6 +119,7 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    tl::expected<void, ErrorCode> SetKvcsCircuitBreaker(KvcsMode mode);
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {
@@ -437,7 +438,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                const TenantId& tenant_id, ReplicaType replica_type)
+                const TenantId& tenant_id, ReplicaType replica_type,
+                const KvcsFence* fence = nullptr)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
@@ -562,6 +564,9 @@ class MasterService {
      * @return true if the replica was evicted, false if the precondition did
      * not hold (the replica was replaced or is already gone), or an error
      */
+    tl::expected<KvcsReply, ErrorCode> ExchangeKvcsTasks(
+        const UUID& client_id, const KvcsExchange& request);
+
     auto EvictDiskReplicaIfCurrent(const UUID& client_id,
                                    const std::string& key,
                                    const TenantId& tenant_id,
@@ -1535,9 +1540,33 @@ class MasterService {
     void RunDfsEviction();
     void RunShardDfsEviction();
     void RunBucketDfsEviction();
-    void InitKvcsDfsEviction();
     void RefreshKvcsDfsUsage();
-    void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
+    tl::expected<void, ErrorCode> CommitPutEnd(const UUID& client_id,
+                                               const ObjectMeta& object_meta,
+                                               const TenantId& tenant_id,
+                                               ReplicaType replica_type,
+                                               const KvcsFence* fence,
+                                               uint64_t& sequence);
+    using KvcsSequence = tl::expected<uint64_t, ErrorCode>;
+    KvcsSequence PersistKvcs(const std::string& key, const KvcsState& state,
+                             std::optional<OpLogEntry> image = std::nullopt,
+                             DurableFinalizeCallback callback = {});
+    tl::expected<void, ErrorCode> WaitKvcs(uint64_t sequence);
+    KvcsSequence BeginKvcs(const std::string& key,
+                           const ReplicateConfig& config,
+                           std::vector<Replica::Descriptor>& descriptors);
+    KvcsSequence CommitKvcs(const std::string& key, ObjectMetadata& metadata);
+    void RestoreKvcs(const std::string& key, const KvcsState& state,
+                     ObjectMetadata* metadata);
+    bool BindKvcsMemory(const Replica& memory, KvcsTask& task, UUID& client);
+    void PromoteKvcs(const KvcsCompletion& hit);
+    void CompleteKvcs(const UUID& client, const KvcsCompletion& result,
+                      bool expired = false);
+    tl::expected<void, ErrorCode> RevokeKvcs(const UUID& client,
+                                             const KvcsFinalize& request);
+    KvcsSequence RemoveKvcs(const std::string& key, ObjectMetadata& metadata,
+                            std::optional<ReplicaID> id, bool physical);
+
     bool RunBucketDfsEvictionInternal(bool force_one);
     bool TryRecoverDfsSpaceAfterAllocationFailure();
     void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
@@ -1646,8 +1675,6 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
-    struct KvcsDfsEviction;
-    std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
@@ -2072,13 +2099,8 @@ class MasterService {
     bool use_disk_replica_{false};
     bool enable_dfs_{false};
     bool use_kvcs_{false};
-    std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
+    std::unique_ptr<KvcsManager> kvcs_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
-    bool dfs_kvcs_eviction_enabled_{false};
-    double dfs_kvcs_eviction_high_watermark_{0.9};
-    double dfs_kvcs_eviction_low_watermark_{0.7};
-    mutable std::mutex dfs_kvcs_usage_mutex_;
-    DfsUsageSnapshot dfs_kvcs_usage_;
     std::unique_ptr<DfsAllocatorInterface> dfs_allocator_;
     ShardAllocator* shard_allocator_{nullptr};
     ImmutableBucketAllocator* bucket_allocator_{nullptr};

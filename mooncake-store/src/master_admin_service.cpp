@@ -1508,6 +1508,35 @@ void MasterAdminServer::RegisterHandler() {
             HandleGetDfsShardCount(req, resp);
         });
     http_server_.set_http_handler<PUT>(
+        "/api/v1/kvcs/circuit_breaker",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            const auto value = req.get_decode_query_value("mode");
+            KvcsMode mode;
+            if (value == "off")
+                mode = KvcsMode::Off;
+            else if (value == "auto")
+                mode = KvcsMode::Auto;
+            else if (value == "force_open")
+                mode = KvcsMode::ForceOpen;
+            else {
+                WriteErrorResponse(resp, status_type::bad_request,
+                                   ErrorCode::INVALID_PARAMS,
+                                   "mode must be off, auto or force_open");
+                return;
+            }
+            WithActiveService(resp, [&](auto service) {
+                auto changed = service->SetKvcsCircuitBreaker(mode);
+                if (!changed) {
+                    WriteErrorResponse(resp,
+                                       ErrorCodeToHttpStatus(changed.error()),
+                                       changed.error());
+                    return;
+                }
+                resp.set_status_and_content(status_type::ok,
+                                            R"({"success":true})");
+            });
+        });
+    http_server_.set_http_handler<PUT>(
         "/api/v1/dfs/shard_count",
         [this](coro_http_request& req, coro_http_response& resp) {
             return HandleExpandDfsShards(req, resp);

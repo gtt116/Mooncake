@@ -11,8 +11,8 @@ namespace mooncake {
 
 class KvcsDriver;
 
-// PR1 binds one Low-Level client to one validated EFC mountpoint.
+// A probe driver shares a one-second deadline across the entire round trip.
 tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
-    uint32_t mountpoint_index);
+    uint32_t mountpoint_index, bool probe = false);
 
 }  // namespace mooncake

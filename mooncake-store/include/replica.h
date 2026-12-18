@@ -21,6 +21,7 @@
 #include <ostream>
 
 #include "types.h"
+#include "storage/kvcs_protocol.h"
 #include "allocator.h"
 #include "master_metric_manager.h"
 
@@ -139,6 +140,7 @@ struct ReplicateConfig {
         per_key_preferred_hca_names;
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    struct_pack::compatible<uint64_t, 5> dfs_soft_pin_ttl_ms;
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
@@ -765,7 +767,8 @@ class Replica {
                      LocalDiskDescriptor, DistributedFSDescriptor>
             descriptor_variant;
         ReplicaStatus status;
-        YLT_REFL(Descriptor, id, descriptor_variant, status);
+        struct_pack::compatible<KvcsFence, 1> kvcs_fence;
+        YLT_REFL(Descriptor, id, descriptor_variant, status, kvcs_fence);
 
         // Helper functions
         bool is_memory_replica() noexcept {

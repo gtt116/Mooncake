@@ -5850,8 +5850,7 @@ CreateStorageBackend(const FileStorageConfig& config) {
 #endif
             } else if (distributed_config.UsesKvcs()) {
                 object_storage_adapter =
-                    std::make_unique<KvcsObjectStorageAdapter>(
-                        distributed_config.object_storage_config_path);
+                    std::make_unique<KvcsObjectStorageAdapter>();
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }

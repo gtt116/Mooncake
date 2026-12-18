@@ -216,6 +216,9 @@ class WrappedMasterService {
 
     tl::expected<std::string, ErrorCode> ServiceReady();
 
+    tl::expected<void, ErrorCode> SetKvcsCircuitBreaker(KvcsMode mode) {
+        return master_service_.SetKvcsCircuitBreaker(mode);
+    }
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
 
     tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>
@@ -420,6 +423,9 @@ class WrappedMasterService {
     // Conditional variant: evicts only when the current record still carries
     // the replica id the caller failed on. Returns false when the replica was
     // replaced in the meantime; the replacement is left untouched.
+    tl::expected<KvcsReply, ErrorCode> ExchangeKvcsTasks(
+        const UUID& client_id, const KvcsExchange& request);
+
     tl::expected<bool, ErrorCode> EvictDiskReplicaIfCurrent(
         const UUID& client_id, const std::string& key,
         const std::string& tenant_id, ReplicaType replica_type,

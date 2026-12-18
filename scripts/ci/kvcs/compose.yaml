@@ -1,0 +1,120 @@
+x-efc: &efc
+  image: kvcs-prod-image-registry.cn-shanghai.cr.aliyuncs.com/kvcs/kvcs-efc:1.0.2
+  privileged: true
+  ipc: shareable
+  shm_size: 2gb
+  stop_grace_period: 30s
+  depends_on:
+    kvcs-go: {condition: service_healthy}
+  environment: &pool
+    KVCS_BACKEND: disk
+    KVCS_POOL_ENABLED: "true"
+    KVCS_CLUSTER: dual
+    KVCS_API_ENDPOINT: kvcs-go:9200
+    KVCS_HEARTBEAT_INTERVAL_SECONDS: "1"
+    KVCS_REGION: cn-hangzhou
+    KVCS_AZ: cn-hangzhou-a
+    KVCS_HPN_ZONE: zone-1
+    KVCS_LOG_OUTPUT: stdout
+  healthcheck:
+    test: ["CMD-SHELL", "test -S /var/run/kvcs/efc-grpc.sock"]
+    interval: 1s
+    retries: 45
+
+x-mooncake: &mooncake
+  init: true
+  stop_grace_period: 3s
+  image: ${COMPOSE_PROJECT_NAME}-mooncake
+  command: ["python3", "-u", "/test.py", "master"]
+  environment: &store
+    MODE: ${MODE:-kvcs}
+    GLOG_logtostderr: "1"
+    MC_STORE_CLUSTER_ID: ${COMPOSE_PROJECT_NAME}
+    MOONCAKE_SNAPSHOT_LOCAL_PATH: /snapshots
+    MOONCAKE_KVCS_MAX_VALUE_SIZE: "1048576"
+    MOONCAKE_KVCS_MAX_KEYS_PER_BATCH: "8"
+    MOONCAKE_DFS_EVICTION_ENABLED: "0"
+    MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS: "1"
+    MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: "67108864"
+
+services:
+  a:
+    <<: *mooncake
+    build:
+      context: ../../..
+      dockerfile: scripts/ci/kvcs/Dockerfile
+    environment:
+      <<: *store
+      MOONCAKE_HOST_ID: a
+    ipc: service:efc-a
+    volumes: [socket-a:/var/run/kvcs, snapshots:/snapshots, ./test.py:/test.py:ro]
+    depends_on:
+      efc-a: {condition: service_healthy}
+
+  b:
+    <<: *mooncake
+    environment:
+      <<: *store
+      MOONCAKE_HOST_ID: b
+    ipc: service:efc-b
+    volumes: [socket-b:/var/run/kvcs, snapshots:/snapshots, ./test.py:/test.py:ro]
+    depends_on:
+      efc-b: {condition: service_healthy}
+
+  checks:
+    image: ${COMPOSE_PROJECT_NAME}-mooncake
+    profiles: [checks]
+    shm_size: 2gb
+    environment:
+      MC_IP: 127.0.0.1
+      PROTOCOL: tcp
+      MOONCAKE_KVCS_TEST_MOCK: "1"
+      LD_PRELOAD: libkvcsmock.so.0
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.21
+    profiles: [ha]
+    command: ["etcd", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://etcd:2379"]
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 1s
+      retries: 30
+
+  kvcs-go:
+    image: kvcs-prod-image-registry.cn-shanghai.cr.aliyuncs.com/kvcs/kvcs-go:1.0.2
+    command: ["all"]
+    environment:
+      KVCS_API_LISTEN_ADDR: 0.0.0.0:9200
+      KVCS_API_INSECURE: "true"
+      KVCS_API_BACKEND: memory
+      KVCS_API_INIT_NAMESPACES: ll
+      KVCS_API_METRICS_ADDR: 127.0.0.1:9094
+      KVCS_MASTER_METRICS_ADDR: 127.0.0.1:9091
+      KVCS_MASTER_NODE_INTERVAL: 1s
+    healthcheck:
+      test: ["CMD", "kvcs-go", "client", "ping", "--addr", "127.0.0.1:9200", "--timeout", "2s"]
+      interval: 1s
+      retries: 30
+
+  efc-a:
+    <<: *efc
+    hostname: ${COMPOSE_PROJECT_NAME}-efc-a
+    environment:
+      <<: *pool
+      KVCS_NODE_ID: efc-a:22101
+      KVCS_VPC_ENDPOINT: efc-a:22101
+    volumes: [socket-a:/var/run/kvcs]
+
+  efc-b:
+    <<: *efc
+    hostname: ${COMPOSE_PROJECT_NAME}-efc-b
+    environment:
+      <<: *pool
+      KVCS_NODE_ID: efc-b:22102
+      KVCS_VPC_ENDPOINT: efc-b:22102
+    volumes: [socket-b:/var/run/kvcs]
+
+volumes:
+  snapshots:
+  socket-a:
+  socket-b:

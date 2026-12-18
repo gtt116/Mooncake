@@ -2,13 +2,18 @@
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "../src/storage/distributed/kvcs/kvcs_batch_window.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,8 +34,30 @@ class MemoryDriver final : public KvcsDriver {
         return stats_;
     }
 
+    bool short_result = false;
+    size_t items_written = 0;
+    size_t queries = 0;
+    KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
+        ++queries;
+        if (short_result) return {};
+        KvcsIoResults results(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto& key = keys[i].logical_key;
+            if (key == EncodeKvcsKey("timeout")) {
+                results[i] = tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+            } else if (!values_.contains(key)) {
+                results[i] = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+                if (key == EncodeKvcsKey("race")) values_[key] = "win";
+            } else if (keys[i].size && keys[i].size != values_.at(key).size()) {
+                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+        }
+        return results;
+    }
+
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
         ++put_calls_;
+        items_written += requests.size();
         KvcsIoResults results;
         for (const auto& request : requests) {
             if (values_.contains(request.logical_key)) {
@@ -98,7 +125,11 @@ class MemoryDriver final : public KvcsDriver {
 class ScopedEfcEnvironment {
    public:
     ScopedEfcEnvironment() {
-        for (const char* name : {"KVCS_MOUNTPOINTS_JSON"}) {
+        for (const char* name :
+             {"MOONCAKE_KVCS_MOUNTPOINT_INDEX", "MOONCAKE_KVCS_READ_WINDOW",
+              "MOONCAKE_KVCS_WRITE_WINDOW", "MOONCAKE_KVCS_GET_WORKERS",
+              "MOONCAKE_KVCS_SET_WORKERS",
+              "MOONCAKE_KVCS_MAX_KEYS_PER_BATCH"}) {
             const char* value = std::getenv(name);
             saved_.emplace_back(
                 name, value ? std::optional<std::string>(value) : std::nullopt);
@@ -122,12 +153,160 @@ KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
 }
 
+TEST(KvcsBatchWindowTest, ReadAndWriteRespectWidthAndSharedDeadline) {
+    using namespace std::chrono_literals;
+    const std::array<size_t, 10> indices{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::array<char, indices.size()> buffers{};
+    const auto caller = std::this_thread::get_id();
+    for (bool read : {false, true}) {
+        std::vector<KvcsIoRequest> destinations;
+        if (read) {
+            for (auto& c : buffers)
+                destinations.push_back({"key", {{&c, 1}}, 1});
+        }
+        for (size_t width : {0, 1, 8}) {
+            SCOPED_TRACE(::testing::Message() << read << "/" << width);
+            KvcsBatchWindow window(width);
+            KvcsIoResults results(indices.size());
+            std::atomic<size_t> active{0}, calls{0};
+            std::promise<void> full, last;
+            auto release = full.get_future().share();
+            auto refilled = last.get_future();
+            window.Run(destinations, indices, 1, INT64_MAX, results,
+                       [&](size_t i, size_t count) {
+                           EXPECT_EQ(count, 1u);
+                           ++calls;
+                           if (width < 2) {
+                               EXPECT_EQ(std::this_thread::get_id(), caller);
+                               EXPECT_EQ(i + 1, calls.load());
+                               return;
+                           }
+                           const auto running = ++active;
+                           EXPECT_LE(running, width);
+                           if (i < width) {
+                               if (running == width) full.set_value();
+                               EXPECT_EQ(release.wait_for(3s),
+                                         std::future_status::ready);
+                           }
+                           if (i == 0) {
+                               EXPECT_EQ(refilled.wait_for(3s),
+                                         std::future_status::ready);
+                           }
+                           if (i == indices.back()) last.set_value();
+                           --active;
+                       });
+            EXPECT_EQ(calls.load(), indices.size());
+            window.Run(
+                destinations, indices, 1, 0, results,
+                [](size_t, size_t) { ADD_FAILURE() << "expired batch"; });
+            for (const auto& result : results) {
+                ASSERT_FALSE(result);
+                EXPECT_EQ(result.error(), ErrorCode::RPC_TIMEOUT);
+            }
+        }
+    }
+}
+
+TEST(KvcsBatchWindowTest, RefillsBeforeFirstBatchFinishesAndDrains) {
+    using namespace std::chrono_literals;
+    KvcsBatchWindow window(2);
+    std::array<char, 6> buffers{};
+    std::vector<KvcsIoRequest> requests;
+    for (auto& buffer : buffers) requests.push_back({"key", {{&buffer, 1}}, 1});
+    const std::array<size_t, 5> indices{0, 2, 3, 4, 5};
+    KvcsIoResults results(requests.size());
+    results[1] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+    std::promise<void> first, last, release;
+    auto started = first.get_future();
+    auto refilled = last.get_future();
+    auto resume = release.get_future();
+    std::atomic<size_t> calls{0};
+    auto fetch = [&](size_t begin, size_t count) {
+        ++calls;
+        if (begin == 0) {
+            first.set_value();
+            resume.wait();
+        } else if (begin == 2) {
+            started.wait();
+            results[indices[begin]] =
+                tl::unexpected(ErrorCode::OBJECT_NOT_FOUND);
+        } else {
+            last.set_value();
+        }
+        EXPECT_EQ(count, begin == 4 ? 1u : 2u);
+        for (size_t i = begin; i < begin + count; ++i)
+            if (results[indices[i]]) buffers[indices[i]] = 'a' + i;
+    };
+    auto work = std::async(std::launch::async, [&] {
+        window.Run(requests, indices, 2, INT64_MAX, results, fetch);
+    });
+    EXPECT_EQ(refilled.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(work.wait_for(0s), std::future_status::timeout);
+    release.set_value();
+    work.get();
+    EXPECT_EQ(calls.load(), 3u);
+    EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(results[3].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(buffers, (std::array<char, 6>{'a', 0, 'b', 0, 'd', 'e'}));
+}
+
+TEST(KvcsBatchWindowTest, WritesRefillAndKeepPerBatchErrors) {
+    using namespace std::chrono_literals;
+    KvcsBatchWindow window(2);
+    const std::array<size_t, 5> indices{0, 1, 2, 3, 4};
+    KvcsIoResults results(indices.size());
+    std::promise<void> release, last;
+    auto resume = release.get_future();
+    auto refilled = last.get_future();
+    auto work = std::async(std::launch::async, [&] {
+        window.Run({}, indices, 2, INT64_MAX, results,
+                   [&](size_t begin, size_t count) {
+                       if (begin == 0) {
+                           resume.wait();
+                       } else if (begin == 2) {
+                           results[begin] =
+                               tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+                       } else {
+                           EXPECT_EQ(count, 1u);
+                           last.set_value();
+                       }
+                   });
+    });
+    EXPECT_EQ(refilled.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(work.wait_for(0s), std::future_status::timeout);
+    release.set_value();
+    work.get();
+    ASSERT_FALSE(results[2]);
+    EXPECT_EQ(results[2].error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    EXPECT_TRUE(results[0] && results[1] && results[3] && results[4]);
+}
+
+TEST(KvcsBatchWindowTest, OverlappingDestinationsStayOrderedAndTimeoutSkipsIo) {
+    KvcsBatchWindow window(8);
+    char buffer[3]{};
+    std::vector<KvcsIoRequest> requests{{"a", {{buffer, 2}}, 2},
+                                        {"b", {{buffer + 1, 2}}, 2}};
+    const std::array<size_t, 2> indices{0, 1};
+    KvcsIoResults results(2);
+    const auto caller = std::this_thread::get_id();
+    auto fetch = [&](size_t begin, size_t) {
+        EXPECT_EQ(std::this_thread::get_id(), caller);
+        std::memset(buffer + begin, 'a' + begin, 2);
+    };
+    window.Run(requests, indices, 1, INT64_MAX, results, fetch);
+    EXPECT_EQ(std::string(buffer, 3), "abb");
+    window.Run(requests, indices, 1, 0, results,
+               [](size_t, size_t) { ADD_FAILURE() << "expired read"; });
+    for (const auto& result : results)
+        EXPECT_EQ(result.error(), ErrorCode::RPC_TIMEOUT);
+}
+
 TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
     std::vector<KvcsMountpointStat> stats{
         {.index = 1, .id = "other", .total_bytes = 200, .used_bytes = 50},
         {.index = 2, .id = "target-mp", .total_bytes = 100, .used_bytes = 25}};
     KvcsCapacityProvider provider(
-        2, "target-mp", std::make_unique<MemoryDriver>(std::move(stats)));
+        2, std::make_unique<MemoryDriver>(std::move(stats)));
     auto capacity = provider.GetCapacity();
     ASSERT_TRUE(capacity.has_value()) << capacity.error();
     EXPECT_TRUE(capacity->enabled);
@@ -138,13 +317,13 @@ TEST(KvcsCapacityProviderTest, SelectsConfiguredMountpoint) {
 TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
     auto get_capacity = [](std::vector<KvcsMountpointStat> stats) {
         KvcsCapacityProvider provider(
-            2, "target-mp", std::make_unique<MemoryDriver>(std::move(stats)));
+            2, std::make_unique<MemoryDriver>(std::move(stats)));
         return provider.GetCapacity();
     };
     EXPECT_FALSE(get_capacity({}).has_value());
     EXPECT_FALSE(
         get_capacity(
-            {{.index = 2, .id = "other", .total_bytes = 100, .used_bytes = 25}})
+            {{.index = 3, .id = "other", .total_bytes = 100, .used_bytes = 25}})
             .has_value());
     EXPECT_FALSE(get_capacity({{.index = 2,
                                 .id = "target-mp",
@@ -156,18 +335,6 @@ TEST(KvcsCapacityProviderTest, RejectsUnknownOrInconsistentCapacity) {
                                 .total_bytes = 100,
                                 .used_bytes = 101}})
                      .has_value());
-}
-
-TEST(KvcsCapacityProviderTest, DeletesLogicalKeyWithSharedEncoding) {
-    auto driver = std::make_unique<MemoryDriver>();
-    auto* driver_ptr = driver.get();
-    KvcsCapacityProvider provider(1, "target-mp", std::move(driver));
-    EXPECT_TRUE(provider.DeleteObject("key"));
-    auto invalid = provider.DeleteObject(std::string(300, 'x'));
-    ASSERT_FALSE(invalid);
-    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
-    ASSERT_EQ(driver_ptr->deleted_keys().size(), 1u);
-    EXPECT_EQ(driver_ptr->deleted_keys()[0], EncodeKvcsKey("key"));
 }
 
 TEST(KvcsObjectStorageAdapterTest, PutGetAndRemove) {
@@ -232,18 +399,21 @@ TEST(KvcsObjectStorageAdapterTest, GetRejectsMasterSizeMismatch) {
     EXPECT_EQ(result[0].error(), ErrorCode::FILE_READ_FAIL);
 }
 
-TEST(KvcsObjectStorageAdapterTest, PutOverwritesAndKeepsErrorsIsolated) {
+TEST(KvcsObjectStorageAdapterTest, PutReusesAndKeepsErrorsIsolated) {
     auto adapter = MakeAdapter();
     ASSERT_TRUE(adapter.Init());
     std::string first = "one";
     iovec first_iov{first.data(), first.size()};
     ASSERT_TRUE(adapter.PutBatch({{"key", &first_iov, 1}})[0]);
+    std::string wrong_size = "longer";
+    EXPECT_EQ(adapter.Put("key", wrong_size).error(),
+              ErrorCode::INVALID_PARAMS);
     std::string replacement = "new";
     iovec replacement_iov{replacement.data(), replacement.size()};
     ASSERT_TRUE(adapter.PutBatch({{"key", &replacement_iov, 1}})[0]);
     std::string output(replacement.size(), '\0');
     ASSERT_TRUE(adapter.GetBatch({{"key", output.data(), output.size()}})[0]);
-    EXPECT_EQ(output, replacement);
+    EXPECT_EQ(output, first);
 
     std::string second = "two";
     iovec invalid_iov{nullptr, second.size()};
@@ -268,24 +438,64 @@ TEST(KvcsObjectStorageAdapterTest, RejectsInvalidRequests) {
     EXPECT_EQ(result[0].error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST(KvcsObjectStorageAdapterTest, DefaultEfcTargetRejectsMultipleMountpoints) {
+TEST(KvcsObjectStorageAdapterTest, SingleIndexDefaultsToZero) {
     ScopedEfcEnvironment environment;
-    auto target = LoadKvcsEfcTarget("");
-    ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_index, 1u);
-    EXPECT_EQ(target->mountpoint_id, "kvcachestore-default");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one","subpath":"/tenant"}]})",
-           1);
-    target = LoadKvcsEfcTarget("");
-    ASSERT_TRUE(target);
-    EXPECT_EQ(target->mountpoint_id, "one");
-    setenv("KVCS_MOUNTPOINTS_JSON",
-           R"({"mountPoints":[{"mountPointID":"one"},{"mountPointID":"two"}]})",
-           1);
-    auto multiple = LoadKvcsEfcTarget("");
-    ASSERT_FALSE(multiple);
-    EXPECT_EQ(multiple.error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_EQ(LoadKvcsMountpointIndex().value(), 0u);
+    for (auto value : {"0", "17", "4294967295"}) {
+        setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", value, 1);
+        EXPECT_EQ(LoadKvcsMountpointIndex().value(), std::stoul(value));
+    }
+    for (auto value : {"", "-1", "2,3", "4294967296", "no"}) {
+        setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", value, 1);
+        EXPECT_EQ(LoadKvcsMountpointIndex().error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(MakeAdapter().Init().error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST(KvcsCapacityProviderTest, UsesOnlyPoolTotal) {
+    std::vector<KvcsMountpointStat> stats{
+        {.index = 3, .id = "other", .total_bytes = 100, .used_bytes = 90},
+        {.index = 0, .id = "total", .total_bytes = 400, .used_bytes = 205}};
+    KvcsCapacityProvider provider(0, std::make_unique<MemoryDriver>(stats));
+    auto usage = provider.GetCapacity();
+    ASSERT_TRUE(usage);
+    EXPECT_EQ(usage->capacity_bytes, 400);
+    EXPECT_EQ(usage->used_bytes, 205);
+    stats.push_back({.index = 0, .id = "duplicate", .total_bytes = 500});
+    KvcsCapacityProvider duplicate(0, std::make_unique<MemoryDriver>(stats));
+    EXPECT_FALSE(duplicate.GetCapacity());
+}
+
+TEST(KvcsObjectStorageAdapterTest, QueryBeforePutAndRecheckConflict) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* d = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+    std::string value = "win";
+    iovec v{value.data(), value.size()};
+    ASSERT_TRUE(adapter.Put("hit", value));
+    bool hit = true, timeout = true, miss = false, race = true;
+    auto results = adapter.PutBatch({{"hit", &v, 1, &hit},
+                                     {"timeout", &v, 1, &timeout},
+                                     {"miss", &v, 1, &miss},
+                                     {"race", &v, 1, &race}});
+    ASSERT_EQ(results.size(), 4u);
+    EXPECT_TRUE(results[0]);
+    EXPECT_EQ(results[1].error(), ErrorCode::RPC_TIMEOUT);
+    EXPECT_TRUE(results[2]);
+    EXPECT_TRUE(results[3]);
+    EXPECT_FALSE(hit);
+    EXPECT_FALSE(timeout);
+    EXPECT_TRUE(miss);
+    EXPECT_FALSE(race);
+    EXPECT_EQ(d->queries, 3u);
+    EXPECT_EQ(d->items_written, 3u);
+    ASSERT_TRUE(adapter.Put("hit", value));
+    EXPECT_EQ(d->put_calls(), 2u);
+    d->short_result = true;
+    EXPECT_EQ(adapter.Put("short", value).error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(d->put_calls(), 2u);
+    EXPECT_TRUE(d->deleted_keys().empty());
 }
 
 #ifdef MOONCAKE_KVCS_TEST_NO_SDK
@@ -299,9 +509,112 @@ TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
 #endif
 
 #ifdef MOONCAKE_KVCS_TEST_SDK
+TEST(KvcsObjectStorageAdapterTest, OfficialMockWorkerDefaultsAndOverrides) {
+    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    ScopedEfcEnvironment env;
+    auto check = [](const char* workers) {
+        auto driver = CreateKvcsLowLevelDriver(0);
+        ASSERT_TRUE(driver);
+        testing::internal::CaptureStderr();
+        auto result = (*driver)->Init();
+        auto log = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(result);
+        EXPECT_NE(log.find(workers), std::string::npos) << log;
+    };
+    check("get_workers=8 set_workers=8");
+    setenv("MOONCAKE_KVCS_GET_WORKERS", "3", 1);
+    setenv("MOONCAKE_KVCS_SET_WORKERS", "5", 1);
+    check("get_workers=3 set_workers=5");
+}
+
+TEST(KvcsObjectStorageAdapterTest, ValidatesWriteWindowIndependently) {
+    ScopedEfcEnvironment env;
+    setenv("MOONCAKE_KVCS_READ_WINDOW", "1", 1);
+    for (const char* value : {"0", "1", "8", "256"}) {
+        setenv("MOONCAKE_KVCS_WRITE_WINDOW", value, 1);
+        EXPECT_TRUE(CreateKvcsLowLevelDriver(0));
+    }
+    for (const char* value : {"-1", "257"}) {
+        setenv("MOONCAKE_KVCS_WRITE_WINDOW", value, 1);
+        auto driver = CreateKvcsLowLevelDriver(0);
+        ASSERT_FALSE(driver);
+        EXPECT_EQ(driver.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedWrite) {
+    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    ScopedEfcEnvironment env;
+    setenv("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "2", 1);
+    setenv("MOONCAKE_KVCS_WRITE_WINDOW", "2", 1);
+    KvcsObjectStorageAdapter adapter;
+    ASSERT_TRUE(adapter.Init());
+    char prefix = 'v';
+    std::array<char, 6> values{'a', 'b', 'c', 'd', 'e', 'f'};
+    std::array<std::array<iovec, 2>, 6> buffers;
+    std::vector<ObjectPutRequest> puts;
+    for (size_t i = 0; i < values.size(); ++i) {
+        buffers[i] = {iovec{&prefix, 1}, iovec{&values[i], 1}};
+        puts.push_back({"write-" + std::to_string(i), buffers[i].data(), 2});
+    }
+    puts[1].iov = nullptr;
+    const auto results = adapter.PutBatch(puts);
+    ASSERT_EQ(results.size(), puts.size());
+    for (size_t i = 0; i < puts.size(); ++i) {
+        if (i == 1) {
+            ASSERT_FALSE(results[i]);
+            EXPECT_EQ(results[i].error(), ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        ASSERT_TRUE(results[i]);
+        char out[2]{};
+        ASSERT_TRUE(adapter.Get(puts[i].logical_key, out, sizeof(out)));
+        EXPECT_EQ(out[0], prefix);
+        EXPECT_EQ(out[1], values[i]);
+    }
+}
+
+TEST(KvcsObjectStorageAdapterTest, RejectsInvalidReadWindow) {
+    ScopedEfcEnvironment env;
+    for (const char* value : {"-1", "257"}) {
+        setenv("MOONCAKE_KVCS_READ_WINDOW", value, 1);
+        auto driver = CreateKvcsLowLevelDriver(0);
+        ASSERT_FALSE(driver);
+        EXPECT_EQ(driver.error(), ErrorCode::INVALID_PARAMS);
+    }
+}
+
+TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
+    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    ScopedEfcEnvironment env;
+    setenv("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "2", 1);
+    setenv("MOONCAKE_KVCS_READ_WINDOW", "2", 1);
+    KvcsObjectStorageAdapter adapter;
+    ASSERT_TRUE(adapter.Init());
+    std::array<char, 6> values{'a', 'b', 'c', 'd', 'e', 'f'}, output{};
+    std::vector<ObjectGetRequest> gets;
+    for (size_t i = 0; i < values.size(); ++i) {
+        auto key = "window-" + std::to_string(i);
+        if (i != 3) {
+            ASSERT_TRUE(adapter.Put(key, {&values[i], 1}));
+        }
+        gets.push_back({key, &output[i], 1});
+    }
+    gets[1].buffer = nullptr;
+    const auto results = adapter.GetBatch(gets);
+    ASSERT_EQ(results.size(), gets.size());
+    EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(results[3].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(output, (std::array<char, 6>{'a', 0, 'c', 0, 'e', 'f'}));
+}
+
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
-    auto created = CreateKvcsLowLevelDriver(1);
+    ScopedEfcEnvironment environment;
+    setenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX", "1", 1);
+    const auto index = LoadKvcsMountpointIndex();
+    ASSERT_TRUE(index);
+    auto created = CreateKvcsLowLevelDriver(*index);
     ASSERT_TRUE(created);
     auto& driver = **created;
     ASSERT_TRUE(driver.Init());
@@ -313,7 +626,12 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     const KvcsIoRequest put{.logical_key = "pr1-mock-roundtrip",
                             .slices = {{value.data(), value.size()}},
                             .size = value.size()};
+    auto absent = driver.BatchQuery({&put, 1});
+    ASSERT_EQ(absent.size(), 1u);
+    ASSERT_FALSE(absent[0]);
+    EXPECT_EQ(absent[0].error(), ErrorCode::OBJECT_NOT_FOUND);
     ASSERT_TRUE(driver.BatchPut({&put, 1})[0]);
+    ASSERT_TRUE(driver.BatchQuery({&put, 1}).at(0));
 
     std::string output(value.size(), '\0');
     const KvcsIoRequest get{.logical_key = put.logical_key,
@@ -326,6 +644,12 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     auto after_delete = driver.BatchGet({&get, 1});
     ASSERT_FALSE(after_delete[0]);
     EXPECT_EQ(after_delete[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+    auto probe = CreateKvcsLowLevelDriver(*index, true);
+    ASSERT_TRUE(probe);
+    ASSERT_TRUE((*probe)->Init());
+    ASSERT_TRUE((*probe)->BatchPut({&put, 1})[0]);
+    ASSERT_TRUE((*probe)->BatchGet({&get, 1})[0]);
+    ASSERT_TRUE((*probe)->BatchDelete(keys)[0]);
 }
 #endif
 

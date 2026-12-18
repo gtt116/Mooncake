@@ -2174,6 +2174,14 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("dfs_replica_num", &ReplicateConfig::dfs_replica_num)
         .def_readwrite("soft_pin_action", &ReplicateConfig::soft_pin_action)
         .def_readwrite("soft_pin_ttl_ms", &ReplicateConfig::soft_pin_ttl_ms)
+        .def_property(
+            "dfs_soft_pin_ttl_ms",
+            [](const ReplicateConfig &cfg) {
+                return cfg.dfs_soft_pin_ttl_ms.value_or(0);
+            },
+            [](ReplicateConfig &cfg, uint64_t ttl) {
+                cfg.dfs_soft_pin_ttl_ms = ttl;
+            })
         .def_readwrite("with_hard_pin", &ReplicateConfig::with_hard_pin)
         .def_readwrite("preferred_segments",
                        &ReplicateConfig::preferred_segments)

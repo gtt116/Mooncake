@@ -88,7 +88,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 storage_backend_)) {
         config_.enable_dfs = !distributed_backend->UsesObjectStorage() ||
                              distributed_backend->UsesKvcs();
-        if (config_.enable_dfs && client_) {
+        if (config_.enable_dfs && client_ && !distributed_backend->UsesKvcs()) {
             client_->SetDfsStorageBackend(distributed_backend);
         }
     }
@@ -141,6 +141,10 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         return init_storage_backend_result;
     }
     if (config_.enable_dfs) {
+        if (auto backend = std::dynamic_pointer_cast<DistributedStorageBackend>(
+                storage_backend_);
+            client_ && backend && backend->UsesKvcs())
+            client_->SetDfsStorageBackend(backend);
         client_buffer_gc_running_.store(true);
         client_buffer_gc_thread_ =
             std::thread(&FileStorage::ClientBufferGCThreadFunc, this);

@@ -678,8 +678,9 @@ DistributedStorageBackend::BatchWrite(
             iovs.reserve(request.slices.size());
             for (const auto& slice : request.slices)
                 iovs.push_back({slice.ptr, slice.size});
-            object_requests.push_back(
-                {request.key, iovs.data(), static_cast<int>(iovs.size())});
+            object_requests.push_back({request.key, iovs.data(),
+                                       static_cast<int>(iovs.size()),
+                                       request.may_have_written});
             request_indices.push_back(index);
         }
 

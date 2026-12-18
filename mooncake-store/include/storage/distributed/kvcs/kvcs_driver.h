@@ -71,6 +71,11 @@ class KvcsDriver {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
+    // Successful items exist. Only OBJECT_NOT_FOUND permits a conditional put.
+    virtual KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) {
+        return KvcsIoResults(keys.size(),
+                             tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
     virtual KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) = 0;
     virtual KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) = 0;
     virtual KvcsIoResults BatchDelete(

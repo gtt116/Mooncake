@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,10 +21,13 @@
 #include <unistd.h>
 
 #include "client_service.h"
+#include "real_client.h"
 #include "../src/config/client_object_checksum_config.h"
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
+#include "storage/distributed/kvcs/kvcs_driver.h"
 #include "test_server_helpers.h"
 #include "common/client_buffer_allocation.h"
 
@@ -49,8 +55,89 @@ class FailingPosixFsAdapter : public PosixFsAdapter {
     std::atomic<int> fail_write_call_{-1};
 };
 
+// A controllable file-backed SDK boundary. Everything above the driver,
+// including the RPC protocol, worker, mc1 encoding and staging, is real.
+class TestDiskDriver final : public KvcsDriver {
+   public:
+    explicit TestDiskDriver(std::string root) : root_(std::move(root)) {}
+    tl::expected<void, ErrorCode> Init() override { return {}; }
+    uint64_t MaxValueSize() const override { return 4 << 20; }
+    KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
+        std::lock_guard lock(mutex_);
+        KvcsIoResults out(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (!std::filesystem::exists(root_ / keys[i].logical_key))
+                out[i] = tl::unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            else if (fail_query || keys[i].logical_key == failed_query_key) {
+                ++query_errors;
+                out[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+            }
+        }
+        return out;
+    }
+    KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
+        ++puts;
+        for (int i = 0; i < 500 && blocked; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard lock(mutex_);
+        KvcsIoResults out(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            auto path = root_ / requests[i].logical_key;
+            if (std::filesystem::exists(path)) {
+                out[i] = tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+                continue;
+            }
+            std::ofstream file(path, std::ios::binary);
+            for (auto& s : requests[i].slices)
+                file.write(static_cast<char*>(s.ptr), s.size);
+            if (!file) out[i] = tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        return out;
+    }
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+        reads += requests.size();
+        if (timeout)
+            return KvcsIoResults(requests.size(),
+                                 tl::unexpected(ErrorCode::RPC_TIMEOUT));
+        std::lock_guard lock(mutex_);
+        KvcsIoResults out(requests.size());
+        for (size_t i = 0; i < requests.size(); ++i) {
+            std::ifstream file(root_ / requests[i].logical_key,
+                               std::ios::binary);
+            if (!file) {
+                out[i] = tl::unexpected(ErrorCode::OBJECT_NOT_FOUND);
+                continue;
+            }
+            for (auto& s : requests[i].slices)
+                file.read(static_cast<char*>(s.ptr), s.size);
+            if (!file) out[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        return out;
+    }
+    KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {
+        std::lock_guard lock(mutex_);
+        for (auto& key : keys)
+            if (std::filesystem::remove(root_ / key)) ++deletes;
+        return KvcsIoResults(keys.size());
+    }
+    std::atomic<int> reads = 0;
+    std::atomic<bool> timeout = false;
+    std::atomic<int> puts = 0;
+    std::atomic<int> deletes = 0;
+    std::atomic<int> query_errors = 0;
+    std::atomic<bool> fail_query = false;
+    ObjectKey failed_query_key;
+    std::atomic<bool> blocked = false;
+
+   private:
+    std::filesystem::path root_;
+    std::mutex mutex_;
+};
+
 class DfsSyncClientTest : public ::testing::Test {
    protected:
+    virtual bool UseKvcs() const { return false; }
+    TestDiskDriver* disk_ = nullptr;
     void SetUp() override {
         root_ = (std::filesystem::temp_directory_path() /
                  ("dfs_sync_client_" + std::to_string(::getpid()) + "_" +
@@ -59,7 +146,12 @@ class DfsSyncClientTest : public ::testing::Test {
         std::filesystem::create_directories(root_);
 
         SetEnv("MOONCAKE_ENABLE_DFS", "1");
-        SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
+        SetEnv("MOONCAKE_DFS_FS_ADAPTER",
+               UseKvcs() ? "kvcs-lowlevel" : "posix");
+        if (UseKvcs()) {
+            SetEnv("MOONCAKE_KVCS_SYNC_WRITE", "false");
+            SetEnv("MOONCAKE_KVCS_CIRCUIT_BREAKER", "off");
+        }
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_SHARD_COUNT", "2");
         SetEnv("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
@@ -91,6 +183,18 @@ class DfsSyncClientTest : public ::testing::Test {
         distributed_config.shard_capacity = 16 * 1024 * 1024;
         distributed_config.alignment = 4096;
 
+        if (UseKvcs()) {
+            distributed_config.fs_adapter_type = "kvcs-lowlevel";
+            auto driver = std::make_unique<TestDiskDriver>(root_);
+            disk_ = driver.get();
+            backend_ = std::make_shared<DistributedStorageBackend>(
+                file_config, distributed_config, nullptr,
+                std::make_unique<KvcsObjectStorageAdapter>(std::move(driver)));
+            ASSERT_TRUE(backend_->Init());
+            writer_->SetDfsStorageBackend(backend_);
+            provider_->SetDfsStorageBackend(backend_);
+            return;
+        }
         auto adapter = std::make_unique<FailingPosixFsAdapter>();
         adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
@@ -237,6 +341,262 @@ class DfsSyncClientTest : public ::testing::Test {
     std::chrono::steady_clock::time_point last_read_lease_deadline_{};
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_env_;
 };
+
+class KvcsTieringClientTest : public DfsSyncClientTest {
+   protected:
+    bool UseKvcs() const override { return true; }
+    template <class Predicate>
+    bool Eventually(Predicate pred) {
+        for (int i = 0; i < 300; ++i) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    }
+};
+
+TEST_F(KvcsTieringClientTest, AsyncOffloadSurvivesClientRestartAndPromotes) {
+    std::string key = "cache", value(4096, 'a');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    disk_->blocked = true;
+    ASSERT_TRUE(writer_->Put(key, slices, ReplicateConfig{}));
+    ASSERT_TRUE(Eventually([&] { return disk_->puts.load() == 1; }));
+    auto before = writer_->Query(key);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->replicas.size(), 1u);
+    ASSERT_TRUE(before->replicas.front().is_memory_replica());
+    std::string memory(value.size(), 'x');
+    std::vector<Slice> read_memory{{memory.data(), memory.size()}};
+    ASSERT_TRUE(writer_->Get(key, *before, read_memory));
+    EXPECT_EQ(memory, value);
+    disk_->blocked = false;
+    ASSERT_TRUE(Eventually([&] { return QueryDfsOnly(key).has_value(); }));
+    ExpectDfsValue(key, value);
+    ASSERT_TRUE(provider_->UnmountSegment(segment_, segment_size_));
+    writer_.reset();
+    provider_.reset();
+    writer_ = CreateClient("127.0.0.1:18103");
+    ASSERT_TRUE(writer_);
+    writer_->SetDfsStorageBackend(backend_);
+    ASSERT_TRUE(writer_->MountSegment(segment_, segment_size_, "tcp"));
+    ExpectDfsOnlyValue(key, value);
+    ExpectDfsOnlyValue(key, value);
+    ASSERT_TRUE(Eventually([&] {
+        auto q = writer_->Query(key);
+        return q && q->replicas.size() == 2;
+    }));
+    auto query = writer_->Query(key);
+    ASSERT_TRUE(query);
+    std::string output(value.size(), 'x');
+    std::vector<Slice> read{{output.data(), output.size()}};
+    ASSERT_TRUE(writer_->Get(key, *query, read));
+    EXPECT_EQ(output, value);
+    EXPECT_EQ(disk_->puts.load(), 1);
+    ASSERT_TRUE(writer_->Remove(key, true));
+    ASSERT_TRUE(Eventually([&] {
+        return !std::filesystem::exists(std::filesystem::path(root_) /
+                                        EncodeKvcsKey(key));
+    }));
+    ASSERT_TRUE(writer_->UnmountSegment(segment_, segment_size_));
+}
+
+TEST_F(KvcsTieringClientTest, WorkerHonorsConfiguredByteCredit) {
+    SetEnv("MOONCAKE_KVCS_MAX_PENDING_BYTES", "4096");
+    provider_->SetDfsStorageBackend(backend_);
+    std::string value(8192, 'a');
+    std::vector<Slice> large{{value.data(), value.size()}};
+    std::vector<Slice> small{{value.data(), 4096}};
+    ASSERT_TRUE(writer_->Put("large", large, ReplicateConfig{}));
+    ASSERT_TRUE(writer_->Put("small", small, ReplicateConfig{}));
+    ASSERT_TRUE(Eventually([&] { return QueryDfsOnly("small").has_value(); }));
+    EXPECT_FALSE(QueryDfsOnly("large"));
+
+    SetEnv("MOONCAKE_KVCS_MAX_PENDING_BYTES", "8192");
+    provider_->SetDfsStorageBackend(backend_);
+    ASSERT_TRUE(Eventually([&] { return QueryDfsOnly("large").has_value(); }));
+    ExpectDfsValue("large", value);
+}
+
+TEST_F(KvcsTieringClientTest, SyncSwitchWaitsForKvcsWithoutExplicitDfs) {
+    SetEnv("MOONCAKE_KVCS_SYNC_WRITE", "true");
+    writer_->SetDfsStorageBackend(backend_);
+    const std::string key = "sync-switch";
+    std::string value(4096, 'b');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    disk_->blocked = true;
+    auto put = std::async(std::launch::async, [&] {
+        return writer_->Put(key, slices, ReplicateConfig{});
+    });
+    EXPECT_TRUE(Eventually([&] { return disk_->puts.load() == 1; }));
+    EXPECT_EQ(put.wait_for(std::chrono::milliseconds(30)),
+              std::future_status::timeout);
+    disk_->blocked = false;
+    ASSERT_TRUE(put.get());
+    ExpectDfsValue(key, value);
+}
+
+TEST_F(KvcsTieringClientTest, BatchSyncAndImmutableUpsert) {
+    std::vector<std::string> keys{"k1", "k2"}, values{"same", "same"};
+    auto slices = MakeSlices(values);
+    for (auto& r : writer_->BatchPut(keys, slices, DfsConfig())) ASSERT_TRUE(r);
+    for (auto& key : keys) ExpectDfsValue(key, "same");
+    auto calls = disk_->puts.load();
+    for (auto& r : writer_->BatchUpsert(keys, slices, DfsConfig()))
+        ASSERT_TRUE(r);
+    EXPECT_EQ(disk_->puts.load(), calls);
+}
+
+TEST_F(KvcsTieringClientTest, FailedQueriesNeverDeleteExistingObjects) {
+    std::vector<std::string> values(2, "same");
+    auto slices = MakeSlices(values);
+    auto path = [&](auto key) {
+        return std::filesystem::path(root_) / EncodeKvcsKey(key);
+    };
+    for (auto key : {"single", "batch", "async"})
+        std::ofstream(path(key)) << values[0];
+    disk_->fail_query = true;
+    auto single = writer_->Put("single", slices[0], DfsOnlyConfig());
+    ASSERT_FALSE(single);
+    EXPECT_EQ(single.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    auto batch = writer_->BatchPut({"batch", "new"}, slices, DfsOnlyConfig());
+    ASSERT_EQ(batch.size(), 2u);
+    EXPECT_FALSE(batch[0]);
+    ASSERT_TRUE(batch[1]);
+    ASSERT_TRUE(writer_->Put("async", slices[0], ReplicateConfig{}));
+    ASSERT_TRUE(Eventually([&] { return disk_->query_errors == 5; }));
+    ASSERT_TRUE(writer_->Remove("new", true));
+    ASSERT_TRUE(
+        Eventually([&] { return !std::filesystem::exists(path("new")); }));
+    EXPECT_EQ(disk_->puts, 1);
+    for (auto key : {"single", "batch", "async"})
+        EXPECT_TRUE(std::filesystem::exists(path(key))) << key;
+}
+
+TEST_F(KvcsTieringClientTest, MixedUpsertOnlyWritesMisses) {
+    std::vector<std::string> keys{"existing", "failed", "missing"};
+    std::vector<std::string> values(keys.size(), "same");
+    auto slices = MakeSlices(values);
+    for (auto i : {0, 1})
+        std::ofstream(std::filesystem::path(root_) / EncodeKvcsKey(keys[i]))
+            << values[i];
+    disk_->failed_query_key = EncodeKvcsKey(keys[1]);
+    auto results = writer_->BatchUpsert(keys, slices, DfsOnlyConfig());
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_TRUE(results[0] && !results[1] && results[2]);
+    ExpectNotFound(keys[1]);
+    EXPECT_EQ(disk_->puts, 1);
+    EXPECT_EQ(disk_->deletes, 0);
+    EXPECT_TRUE(writer_->Upsert(keys[0], slices[0], DfsOnlyConfig()));
+    EXPECT_EQ(disk_->puts, 1);
+}
+
+TEST_F(KvcsTieringClientTest,
+       TimeoutPreservesReplicaAndIsolationBlocksCachedReads) {
+    const std::string key = "held";
+    std::string value(4096, 'a'), output(value.size(), 'x');
+    std::vector<Slice> data{{value.data(), value.size()}},
+        read{{output.data(), output.size()}};
+    ASSERT_TRUE(writer_->Put(key, data, DfsOnlyConfig()));
+    auto cached = QueryDfsOnly(key);
+    ASSERT_TRUE(cached);
+    disk_->timeout = true;
+    EXPECT_FALSE(writer_->Get(key, *cached, read));
+    EXPECT_GT(disk_->reads, 0);
+    disk_->timeout = false;
+    ASSERT_TRUE(QueryDfsOnly(key));
+    ASSERT_TRUE(writer_->Get(key, *cached, read));
+    ASSERT_EQ(output, value);
+    ASSERT_TRUE(master_.service()->SetKvcsCircuitBreaker(KvcsMode::ForceOpen));
+    ASSERT_TRUE(Eventually([&] { return !writer_->Get(key, *cached, read); }));
+    const auto reads = disk_->reads.load();
+    EXPECT_FALSE(writer_->Get(key, *cached, read));
+    std::unordered_map<std::string, std::vector<Slice>> batch{{key, read}};
+    auto results = writer_->BatchGet({key}, {*cached}, batch);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_FALSE(results[0]);
+    EXPECT_EQ(disk_->reads, reads);
+    EXPECT_EQ(disk_->deletes, 0);
+}
+
+TEST_F(KvcsTieringClientTest, RemoveDuringOffloadCleansLateWrite) {
+    auto caller = CreateClient("127.0.0.1:18109");
+    ASSERT_TRUE(caller);
+    std::string payload(4096, 'x');
+    std::vector<Slice> slices{{payload.data(), payload.size()}};
+    for (std::string key : {"single", "all"}) {
+        auto file = std::filesystem::path(root_) / EncodeKvcsKey(key);
+        auto before = disk_->puts.load();
+        disk_->blocked = true;
+        ASSERT_TRUE(writer_->Put(key, slices, ReplicateConfig{}));
+        ASSERT_TRUE(Eventually([&] { return disk_->puts > before; }));
+        if (key == "single") {
+            ASSERT_TRUE(caller->Remove(key, true));
+        } else {
+            auto count = caller->RemoveAll(true);
+            ASSERT_TRUE(count);
+            ASSERT_EQ(*count, 1);
+        }
+        EXPECT_FALSE(caller->Query(key));
+        disk_->blocked = false;
+        ASSERT_TRUE(Eventually([&] { return disk_->deletes > before; }));
+        EXPECT_FALSE(std::filesystem::exists(file));
+    }
+}
+
+TEST_F(KvcsTieringClientTest, CloseUnmountsMemoryWhileStoreIsAlive) {
+    RealClient store;
+    store.client_ = std::move(provider_);
+    FileStorageConfig config;
+    config.storage_filepath = root_;
+    config.local_buffer_size = segment_size_;
+    store.file_storage_ =
+        std::make_shared<FileStorage>(config, store.client_, "");
+
+    std::string value(4096, 'x');
+    std::vector<Slice> slices{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put("closing", slices, DfsConfig()));
+    auto before = writer_->Query("closing");
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->replicas.size(), 2u);
+
+    auto close =
+        std::async(std::launch::async, [&] { return store.tearDownAll(); });
+    ASSERT_TRUE(Eventually([&] {
+        auto current = writer_->Query("closing");
+        return current && current->replicas.size() == 1 &&
+               current->replicas.front().is_dfs_replica();
+    }));
+    // A reader can receive the old address just before the unmount RPC.
+    auto mem =
+        std::find_if(before->replicas.begin(), before->replicas.end(),
+                     [](const auto& r) { return r.is_memory_replica(); });
+    ASSERT_NE(mem, before->replicas.end());
+    QueryResult held({*mem}, before->lease_timeout, before->object_checksum);
+    std::string output(value.size(), ' ');
+    std::vector<Slice> read{{output.data(), output.size()}};
+    EXPECT_TRUE(writer_->Get("closing", held, read));
+    EXPECT_TRUE(output == value);
+    ASSERT_EQ(close.get(), 0);
+    ExpectDfsOnlyValue("closing", value);
+}
+
+TEST_F(KvcsTieringClientTest, CloseDrainsCancelledOffload) {
+    RealClient store;
+    store.client_ = provider_;  // Another reference keeps Client alive.
+    std::string payload(4096, 'x');
+    std::vector<Slice> slices{{payload.data(), payload.size()}};
+    disk_->blocked = true;
+    ASSERT_TRUE(writer_->Put("closing", slices, ReplicateConfig{}));
+    ASSERT_TRUE(Eventually([&] { return disk_->puts == 1; }));
+    ASSERT_TRUE(writer_->Remove("closing", true));
+    auto close =
+        std::async(std::launch::async, [&] { return store.tearDownAll(); });
+    EXPECT_EQ(close.wait_for(std::chrono::milliseconds(200)),
+              std::future_status::timeout);
+    disk_->blocked = false;
+    EXPECT_EQ(close.get(), 0);
+    EXPECT_TRUE(Eventually([&] { return disk_->deletes == 1; }));
+}
 
 TEST_F(DfsSyncClientTest, PutAndUpsertReturnAfterDfsWrite) {
     const std::string key = "sync_put_upsert";

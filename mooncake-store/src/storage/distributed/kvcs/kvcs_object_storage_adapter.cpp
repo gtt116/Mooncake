@@ -45,9 +45,6 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
 
 }  // namespace
 
-KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path)
-    : efc_config_path_(std::move(efc_config_path)) {}
-
 KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(
     std::unique_ptr<KvcsDriver> driver)
     : driver_(std::move(driver)) {}
@@ -66,15 +63,11 @@ tl::expected<ObjectKey, ErrorCode> KvcsObjectStorageAdapter::EncodeKey(
 
 tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
     if (initialized_) return {};
-    uint32_t mountpoint_index = 1;
-    std::string mountpoint_id = "injected";
+    auto index = LoadKvcsMountpointIndex();
+    if (!index) return tl::make_unexpected(index.error());
     if (!driver_) {
-        auto target = LoadKvcsEfcTarget(efc_config_path_);
-        if (!target) return tl::make_unexpected(target.error());
-        auto driver = CreateKvcsLowLevelDriver(target->mountpoint_index);
+        auto driver = CreateKvcsLowLevelDriver(*index);
         if (!driver) return tl::make_unexpected(driver.error());
-        mountpoint_id = std::move(target->mountpoint_id);
-        mountpoint_index = target->mountpoint_index;
         driver_ = std::move(*driver);
     }
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -85,8 +78,7 @@ tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
         driver_->MaxKeySize() > kKvcsMaxKeySize)
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     initialized_ = true;
-    LOG(INFO) << "KVCS Low Level mountpoint_id=" << mountpoint_id
-              << ", mountpoint_index=" << mountpoint_index;
+    LOG(INFO) << "KVCS Low Level mountpoint_index=" << *index;
     return {};
 }
 
@@ -114,6 +106,7 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
     std::unordered_set<std::string> keys;
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
+        if (request.may_have_written) *request.may_have_written = false;
         if (!request.iov || request.iovcnt <= 0) {
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
@@ -149,29 +142,47 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         put_indices.push_back(i);
     }
 
-    std::vector<ObjectKey> encoded_keys;
-    encoded_keys.reserve(puts.size());
-    for (const auto& put : puts) encoded_keys.push_back(put.logical_key);
-    auto deleted = driver_->BatchDelete(encoded_keys);
-    if (deleted.size() != puts.size())
-        return Errors<void>(requests.size(), ErrorCode::INTERNAL_ERROR);
+    auto query = [&](const auto& indices, const auto& batch) {
+        RunKvcsBatch<void>(
+            indices, results, [&] { return driver_->BatchQuery(batch); },
+            [](auto result, size_t) { return result; });
+    };
+    query(put_indices, puts);
 
     std::vector<KvcsIoRequest> pending;
+    size_t reused = 0;
     std::vector<size_t> pending_indices;
-    pending.reserve(puts.size());
-    pending_indices.reserve(put_indices.size());
-    for (size_t i = 0; i < deleted.size(); ++i) {
-        if (!deleted[i]) {
-            results[put_indices[i]] = tl::make_unexpected(deleted[i].error());
+    for (size_t i = 0; i < puts.size(); ++i) {
+        const auto index = put_indices[i];
+        if (results[index]) ++reused;
+        if (results[index] ||
+            results[index].error() != ErrorCode::OBJECT_NOT_FOUND)
             continue;
-        }
         pending.push_back(std::move(puts[i]));
-        pending_indices.push_back(put_indices[i]);
+        pending_indices.push_back(index);
+        if (auto* flag = requests[index].may_have_written) *flag = true;
     }
-
     RunKvcsBatch<void>(
         pending_indices, results, [&] { return driver_->BatchPut(pending); },
         [](auto result, size_t) { return result; });
+
+    // A competing immutable write may have won between query and create.
+    uint64_t written = 0;
+    puts.clear();
+    put_indices.clear();
+    for (size_t i = 0; i < pending.size(); ++i) {
+        const auto index = pending_indices[i];
+        if (results[index]) written += pending[i].size;
+        if (results[index] ||
+            results[index].error() != ErrorCode::OBJECT_ALREADY_EXISTS)
+            continue;
+        if (auto* flag = requests[index].may_have_written) *flag = false;
+        puts.push_back(std::move(pending[i]));
+        put_indices.push_back(index);
+    }
+    query(put_indices, puts);
+    VLOG(1) << "action=kvcs_put, reused=" << reused
+            << ", written_bytes=" << written << ", conflicts=" << puts.size();
     return results;
 }
 
@@ -214,8 +225,17 @@ std::vector<tl::expected<size_t, ErrorCode>> KvcsObjectStorageAdapter::GetBatch(
 }
 
 tl::expected<bool, ErrorCode> KvcsObjectStorageAdapter::Exists(
-    const std::string&) {
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    const std::string& key) {
+    if (!initialized_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    auto encoded = EncodeKey(key);
+    if (!encoded) return tl::make_unexpected(encoded.error());
+    KvcsIoRequest request{std::move(*encoded), {}, 0};
+    auto results = driver_->BatchQuery({&request, 1});
+    if (results.size() != 1)
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (results.front()) return true;
+    if (results.front().error() == ErrorCode::OBJECT_NOT_FOUND) return false;
+    return tl::make_unexpected(results.front().error());
 }
 
 tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Delete(

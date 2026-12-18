@@ -15,6 +15,7 @@
 
 #include "environ.h"
 #include "environment_variables.h"
+#include "kvcs_batch_window.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
 
 #ifdef MOONCAKE_HAVE_KVCS_SDK
@@ -25,15 +26,20 @@ namespace mooncake {
 namespace {
 #ifdef MOONCAKE_HAVE_KVCS_SDK
 
+constexpr int kMaxWindow = 256;
+
 struct Config {
     std::string socket = "/var/run/kvcs/efc-grpc.sock";
     uint64_t max_value_size = 4ULL * 1024 * 1024;
     uint32_t max_key_size = kKvcsDefaultMaxKeySize;
     int max_keys_per_batch = 8;
-    int get_workers = 1;
-    int set_workers = 1;
+    int read_window = 8;
+    int write_window = 8;
+    int get_workers = 8;
+    int set_workers = 8;
     int simple_workers = 1;
     uint64_t operation_timeout_ms = 30000;
+    int64_t probe_deadline_ns = 0;
 };
 
 tl::expected<Config, ErrorCode> ReadConfig() {
@@ -48,6 +54,10 @@ tl::expected<Config, ErrorCode> ReadConfig() {
                         static_cast<int>(config.max_key_size));
     config.max_keys_per_batch = Environ::ReadOr(
         Variables::MOONCAKE_KVCS_MAX_KEYS_PER_BATCH, config.max_keys_per_batch);
+    config.read_window = Environ::ReadOr(Variables::MOONCAKE_KVCS_READ_WINDOW,
+                                         config.read_window);
+    config.write_window = Environ::ReadOr(Variables::MOONCAKE_KVCS_WRITE_WINDOW,
+                                          config.write_window);
     config.get_workers = Environ::ReadOr(Variables::MOONCAKE_KVCS_GET_WORKERS,
                                          config.get_workers);
     config.set_workers = Environ::ReadOr(Variables::MOONCAKE_KVCS_SET_WORKERS,
@@ -64,7 +74,9 @@ tl::expected<Config, ErrorCode> ReadConfig() {
         config.max_value_size >
             static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
         max_key_size <= 0 || max_key_size > static_cast<int>(kKvcsMaxKeySize) ||
-        config.max_keys_per_batch <= 0 || config.get_workers < 0 ||
+        config.max_keys_per_batch <= 0 || config.read_window < 0 ||
+        config.read_window > kMaxWindow || config.write_window < 0 ||
+        config.write_window > kMaxWindow || config.get_workers < 0 ||
         config.set_workers < 0 || config.simple_workers < 0 ||
         config.operation_timeout_ms == 0 ||
         config.operation_timeout_ms > timeout_limit) {
@@ -77,9 +89,9 @@ tl::expected<Config, ErrorCode> ReadConfig() {
 ErrorCode CallError(int status) {
     const auto code = status < 0 ? -static_cast<int64_t>(status) : status;
     switch (code) {
+        // Only an item status can establish that a particular key is absent.
         case KVCS_NOT_FOUND:
         case KVCS_NAMESPACE_NOT_FOUND:
-            return ErrorCode::OBJECT_NOT_FOUND;
         case KVCS_INCOMPLETE:
         case KVCS_UNAVAILABLE:
         case KVCS_INVALID_MOUNT_POINT:
@@ -109,7 +121,14 @@ ErrorCode ItemError(int status) {
         case ENOSPC:
         case ENOMEM:
             return ErrorCode::NO_AVAILABLE_HANDLE;
+        case EIO:
+        case EAGAIN:
+        case ECONNRESET:
+        case ECONNREFUSED:
+        case EHOSTUNREACH:
+        case ENETUNREACH:
         case ENODEV:
+        case KVCS_INVALID_MOUNT_POINT:
             return ErrorCode::DFS_SERVICE_UNAVAILABLE;
         case ETIMEDOUT:
             return ErrorCode::RPC_TIMEOUT;
@@ -165,7 +184,10 @@ void SetBatchError(KvcsIoResults& results, const std::vector<size_t>& indices,
 class KvcsLowLevelDriver final : public KvcsDriver {
    public:
     KvcsLowLevelDriver(Config config, uint32_t index)
-        : config_(std::move(config)), options_{.mountpoint_index = index} {}
+        : config_(std::move(config)),
+          options_{.mountpoint_index = index},
+          read_window_(config_.read_window),
+          write_window_(config_.write_window) {}
     ~KvcsLowLevelDriver() override {
         if (client_) kvcs_ll_client_destroy(client_);
     }
@@ -185,6 +207,13 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             return tl::make_unexpected(
                 errno == EINVAL ? ErrorCode::INVALID_PARAMS
                                 : ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        if (!config_.probe_deadline_ns) {
+            LOG(INFO) << "KVCS read_window=" << config_.read_window
+                      << " write_window=" << config_.write_window
+                      << " max_keys_per_batch=" << config_.max_keys_per_batch
+                      << " get_workers=" << config_.get_workers
+                      << " set_workers=" << config_.set_workers;
+        }
         return {};
     }
     uint64_t MaxValueSize() const override { return config_.max_value_size; }
@@ -195,9 +224,20 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         if (!client_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         std::vector<kvcs_mountpoint_stat_t> native(KVCS_MOUNTPOINT_MAX);
         int count = 0;
-        const int call = kvcs_ll_mp_stat(
-            client_, native.data(), static_cast<int>(native.size()), &count,
-            DeadlineNs(config_.operation_timeout_ms));
+        const auto deadline = (config_.probe_deadline_ns
+                                   ? config_.probe_deadline_ns
+                                   : DeadlineNs(config_.operation_timeout_ms));
+        auto stat = [&] {
+            return kvcs_ll_mp_stat(client_, native.data(),
+                                   static_cast<int>(native.size()), &count,
+                                   deadline);
+        };
+        int call = stat();
+        if (call == -KVCS_BUFFER_TOO_SMALL &&
+            count > static_cast<int>(native.size())) {
+            native.resize(count);
+            call = stat();
+        }
         if (call < 0) return tl::make_unexpected(CallError(call));
         if (count < 0 || static_cast<size_t>(count) > native.size())
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -218,18 +258,72 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         return stats;
     }
 
+    KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
+        if (!client_)
+            return Errors<KvcsIoResults>(keys.size(),
+                                         ErrorCode::INTERNAL_ERROR);
+        KvcsIoResults results(keys.size());
+        auto indices = CollectValidIndices(
+            keys,
+            [this](const KvcsIoRequest& key) {
+                return IsKvcsKeyStringSafe(key.logical_key,
+                                           config_.max_key_size);
+            },
+            results);
+        const size_t limit = config_.max_keys_per_batch;
+        for (size_t begin = 0; begin < indices.size(); begin += limit) {
+            const int count =
+                static_cast<int>(std::min(limit, indices.size() - begin));
+            std::vector<const char*> names(count);
+            std::vector<kvcs_query_result_t> native(count);
+            for (int i = 0; i < count; ++i)
+                names[i] = keys[indices[begin + i]].logical_key.c_str();
+            const int rc = kvcs_ll_batch_query(
+                client_, names.data(), count, native.data(), count,
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
+            if (rc != count) {
+                auto error = rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
+                SetBatchError(results, indices, begin, count, error);
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    const auto& item = native[i];
+                    const std::string_view status(
+                        item.status, strnlen(item.status, sizeof(item.status)));
+                    const auto expected = keys[indices[begin + i]].size;
+                    if (status == "ok" &&
+                        (item.total_size < 0 ||
+                         (expected && item.total_size > 0 &&
+                          static_cast<uint64_t>(item.total_size) != expected)))
+                        results[indices[begin + i]] =
+                            tl::unexpected(ErrorCode::INVALID_PARAMS);
+                    else if (status != "ok")
+                        results[indices[begin + i]] = tl::make_unexpected(
+                            status == "not_found"
+                                ? ErrorCode::OBJECT_NOT_FOUND
+                                : ErrorCode::DFS_SERVICE_UNAVAILABLE);
+                }
+            }
+            kvcs_query_result_free(native.data(), count);
+        }
+        return results;
+    }
+
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
         if (!client_)
             return Errors<KvcsIoResults>(requests.size(),
                                          ErrorCode::INTERNAL_ERROR);
+        const auto deadline = config_.probe_deadline_ns
+                                  ? config_.probe_deadline_ns
+                                  : DeadlineNs(config_.operation_timeout_ms);
         KvcsIoResults results(requests.size());
         auto valid_indices = CollectValidIndices(
             requests, [this](const auto& request) { return Valid(request); },
             results);
 
-        const size_t limit = static_cast<size_t>(config_.max_keys_per_batch);
-        for (size_t begin = 0; begin < valid_indices.size(); begin += limit) {
-            const size_t count = std::min(limit, valid_indices.size() - begin);
+        auto put = [&](size_t begin, size_t count) {
             std::vector<std::vector<const void*>> pointers(count);
             std::vector<std::vector<size_t>> sizes(count);
             std::vector<kvcs_ll_put_item_t> items(count);
@@ -249,12 +343,11 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             }
             const int call = kvcs_ll_batch_put(
                 client_, items.data(), static_cast<int>(count), native.data(),
-                static_cast<int>(count),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                static_cast<int>(count), deadline, &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
-                continue;
+                return;
             }
             for (size_t i = 0; i < count; ++i) {
                 const size_t result_index = valid_indices[begin + i];
@@ -264,7 +357,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                               tl::make_unexpected(ItemError(native[i].status)))
                         : tl::expected<void, ErrorCode>();
             }
-        }
+        };
+        write_window_.Run({}, valid_indices, config_.max_keys_per_batch,
+                          deadline, results, put);
         return results;
     }
 
@@ -272,17 +367,21 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         if (!client_)
             return Errors<KvcsIoResults>(requests.size(),
                                          ErrorCode::INTERNAL_ERROR);
+        const auto deadline = config_.probe_deadline_ns
+                                  ? config_.probe_deadline_ns
+                                  : DeadlineNs(config_.operation_timeout_ms);
         KvcsIoResults results(requests.size());
         auto valid_indices = CollectValidIndices(
             requests,
             [this](const auto& request) {
-                return request.slices.size() == 1 && Valid(request);
+                return request.slices.size() == 1 && Valid(request) &&
+                       request.size <=
+                           UINTPTR_MAX - reinterpret_cast<uintptr_t>(
+                                             request.slices.front().ptr);
             },
             results);
 
-        const size_t limit = static_cast<size_t>(config_.max_keys_per_batch);
-        for (size_t begin = 0; begin < valid_indices.size(); begin += limit) {
-            const size_t count = std::min(limit, valid_indices.size() - begin);
+        auto fetch = [&](size_t begin, size_t count) {
             std::vector<kvcs_ll_get_item_t> items(count);
             std::vector<void*> buffers(count);
             std::vector<size_t> capacities(count);
@@ -296,12 +395,12 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             }
             const int call = kvcs_ll_batch_get_into(
                 client_, items.data(), static_cast<int>(count), buffers.data(),
-                capacities.data(), statuses.data(), lengths.data(),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                capacities.data(), statuses.data(), lengths.data(), deadline,
+                &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
-                continue;
+                return;
             }
             for (size_t i = 0; i < count; ++i) {
                 const size_t result_index = valid_indices[begin + i];
@@ -323,7 +422,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 }
                 results[result_index] = {};
             }
-        }
+        };
+        read_window_.Run(requests, valid_indices, config_.max_keys_per_batch,
+                         deadline, results, fetch);
         return results;
     }
 
@@ -349,7 +450,10 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             const int call = kvcs_ll_batch_delete(
                 client_, pointers.data(), static_cast<int>(count),
                 statuses.data(), static_cast<int>(count),
-                DeadlineNs(config_.operation_timeout_ms), &options_);
+                (config_.probe_deadline_ns
+                     ? config_.probe_deadline_ns
+                     : DeadlineNs(config_.operation_timeout_ms)),
+                &options_);
             if (call < 0) {
                 SetBatchError(results, valid_indices, begin, count,
                               CallError(call));
@@ -386,6 +490,8 @@ class KvcsLowLevelDriver final : public KvcsDriver {
 
     Config config_;
     kvcs_ll_batch_opts_t options_;
+    KvcsBatchWindow read_window_;
+    KvcsBatchWindow write_window_;
     kvcs_ll_client_t* client_ = nullptr;
 };
 
@@ -393,15 +499,15 @@ class KvcsLowLevelDriver final : public KvcsDriver {
 }  // namespace
 
 tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
-    uint32_t mountpoint_index) {
+    uint32_t mountpoint_index, bool probe) {
 #ifdef MOONCAKE_HAVE_KVCS_SDK
-    if (mountpoint_index == 0)
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
+    if (probe) config->probe_deadline_ns = DeadlineNs(1000);
     return std::unique_ptr<KvcsDriver>(
         std::make_unique<KvcsLowLevelDriver>(*config, mountpoint_index));
 #else
+    (void)probe;
     (void)mountpoint_index;
     return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
 #endif

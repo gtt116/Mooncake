@@ -21,6 +21,8 @@ struct ObjectPutRequest {
     std::string logical_key;
     const iovec* iov = nullptr;
     int iovcnt = 0;
+    // Optional per-item output. A failed lookup never submitted a write.
+    bool* may_have_written = nullptr;
 };
 
 struct ObjectGetRequest {
