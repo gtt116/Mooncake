@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <future>
 #include <iomanip>
 #include <limits>
 #if defined(__linux__)
@@ -28,6 +29,7 @@
 #include <ranges>
 #include <span>
 #include <sched.h>
+#include <system_error>
 #include <thread>
 #include <set>
 #include <utility>
@@ -1621,6 +1623,13 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(err);
     }
 
+    // KVCS reads an immutable key. Only the lookup needs a valid lease.
+    const bool kvcs_read = kvcs_worker_ && replica.is_dfs_replica();
+    if (kvcs_read && query_result.IsLeaseExpired()) {
+        LOG(WARNING) << "lease_expired_before_kvcs_read key=" << object_key;
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    }
+
     // Check local hot cache and update replica descriptor if cache hit
     bool cache_used = false;
     if (hot_cache_ && replica.is_memory_replica()) {
@@ -1634,6 +1643,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         err = TransferRead(replica, slices);
     }
 
+    const bool expired = !kvcs_read && query_result.IsLeaseExpired();
     // Release the cache block after transfer completes (memcpy is done)
     if (hot_cache_ && cache_used) {
         hot_cache_->ReleaseHotKey(object_key);
@@ -1668,6 +1678,12 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(checksum_result.error());
     }
 
+    if (expired) {
+        LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
+                     << object_key;
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    }
+
     // Frequency admission: only promote frequently accessed keys to hot cache.
     // Skip when cache_used — data was already served from local cache, no need
     // to re-promote or increment the CMS counter.
@@ -1675,11 +1691,6 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         ProcessSlicesAsync(object_key, slices, replica);
     }
 
-    if (query_result.IsLeaseExpired()) {
-        LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                     << object_key;
-        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
-    }
     if (kvcs_worker_) kvcs_worker_->Read(object_key, replica, ErrorCode::OK);
     // Log cache hit statistics
     if (hot_cache_ && replica.is_memory_replica()) {
@@ -1793,10 +1804,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         std::vector<bool> cache_used;
     };
     std::unordered_map<std::string, TargetReadGroup> target_groups;
-    std::vector<DfsReadRequest> dfs_read_requests;
-    auto kvcs_lease = std::chrono::steady_clock::time_point::max();
-    std::vector<size_t> dfs_read_indices;
-    std::vector<Replica::Descriptor> dfs_read_replicas;
+    std::vector<std::pair<size_t, Replica::Descriptor>> dfs_reads;
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
     // Record batch get transfer latency (Submit + Wait)
     auto t0_batch_get = std::chrono::steady_clock::now();
@@ -1840,28 +1848,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         // Submit transfer operation asynchronously
         std::optional<TransferFuture> future;
         if (replica.is_dfs_replica()) {
-            if (!dfs_storage_backend_ ||
-                (kvcs_worker_ && !kvcs_worker_->Allowed())) {
-                LOG(ERROR) << "DFS backend is not initialized";
-                if (auto* dfs_metric = GetDfsMetricPtr()) {
-                    dfs_metric->RecordReadErrors(
-                        toString(ErrorCode::DFS_SERVICE_UNAVAILABLE));
-                }
-                results[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-                continue;
-            }
-            if (kvcs_worker_) {
-                if (query_result.IsLeaseExpired(t0_batch_get)) {
-                    results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
-                    continue;
-                }
-                kvcs_lease = std::min(kvcs_lease, query_result.lease_timeout);
-            }
-            const auto& desc = replica.get_dfs_descriptor();
-            dfs_read_requests.push_back(
-                DfsReadRequest{key, desc, slices_it->second});
-            dfs_read_indices.push_back(i);
-            dfs_read_replicas.push_back(replica);
+            dfs_reads.emplace_back(i, std::move(replica));
             continue;
         } else if (replica.is_nof_replica()) {
             auto contiguous_range = GetContiguousSliceRange(slices_it->second);
@@ -1935,12 +1922,45 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 << " keys from " << endpoint;
     }
 
-    if (!dfs_read_requests.empty()) {
+    const auto& destinations = slices;
+    auto read_dfs = [&] {
         auto* dfs_metric = GetDfsMetricPtr();
         const auto dfs_read_start = std::chrono::steady_clock::now();
+        // Check when this batch actually starts, including a serial fallback.
+        if (kvcs_worker_) {
+            std::erase_if(dfs_reads, [&](const auto& read) {
+                const auto index = read.first;
+                if (dfs_read_start < query_results[index].lease_timeout)
+                    return false;
+                LOG(WARNING) << "lease_expired_before_kvcs_read key="
+                             << object_keys[index];
+                results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                return true;
+            });
+        }
+        if (dfs_reads.empty()) return;
+        if (!dfs_storage_backend_ ||
+            (kvcs_worker_ && !kvcs_worker_->Allowed())) {
+            LOG(ERROR) << (dfs_storage_backend_
+                               ? "KVCS reads are disabled"
+                               : "DFS backend is not initialized");
+            const auto err = ErrorCode::DFS_SERVICE_UNAVAILABLE;
+            if (dfs_metric)
+                dfs_metric->RecordReadErrors(toString(err), dfs_reads.size());
+            for (const auto& [index, replica] : dfs_reads)
+                results[index] = tl::unexpected(err);
+            dfs_reads.clear();
+            return;
+        }
+        std::vector<DfsReadRequest> dfs_read_requests;
+        dfs_read_requests.reserve(dfs_reads.size());
+        for (const auto& [index, replica] : dfs_reads) {
+            const auto& key = object_keys[index];
+            dfs_read_requests.push_back(
+                {key, replica.get_dfs_descriptor(), destinations.at(key)});
+        }
         const auto deadline =
-            kvcs_worker_ ? kvcs_worker_->GetDeadlineNs(t0_batch_get, kvcs_lease)
-                         : 0;
+            kvcs_worker_ ? kvcs_worker_->GetDeadlineNs(t0_batch_get) : 0;
         auto dfs_results =
             dfs_storage_backend_->BatchRead(dfs_read_requests, deadline);
         const auto dfs_read_latency_us = elapsed_us_since(dfs_read_start);
@@ -1950,17 +1970,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             LOG(ERROR) << "DFS BatchRead response size mismatch: expected "
                        << dfs_read_requests.size() << ", got "
                        << dfs_results.size();
-            for (size_t index : dfs_read_indices) {
+            for (const auto& [index, replica] : dfs_reads) {
                 results[index] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (dfs_metric) {
                 dfs_metric->RecordReadErrors(
                     toString(ErrorCode::INTERNAL_ERROR),
-                    static_cast<int64_t>(dfs_read_indices.size()));
+                    static_cast<int64_t>(dfs_reads.size()));
             }
         } else {
             for (size_t i = 0; i < dfs_results.size(); ++i) {
-                const size_t index = dfs_read_indices[i];
+                const auto& [index, replica] = dfs_reads[i];
                 const auto& request = dfs_read_requests[i];
                 if (!dfs_results[i]) {
                     LOG(WARNING) << "DFS read failed, action=batch_read, key="
@@ -1975,9 +1995,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     results[index] = tl::unexpected(dfs_results[i].error());
                     if (!kvcs_worker_ &&
                         dfs_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                        ReconcileMissingKvcsReplica(request.key,
-                                                    query_results[index],
-                                                    dfs_read_replicas[i]);
+                        ReconcileMissingKvcsReplica(
+                            request.key, query_results[index], replica);
                     }
                     continue;
                 }
@@ -1998,6 +2017,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     results[index] = tl::unexpected(checksum_result.error());
                     continue;
                 }
+                if (!kvcs_worker_ && query_results[index].IsLeaseExpired()) {
+                    LOG(WARNING)
+                        << "lease_expired_before_data_transfer_completed key="
+                        << request.key;
+                    results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    continue;
+                }
                 results[index] = {};
             }
         }
@@ -2011,61 +2037,66 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 << ", succeeded=" << dfs_success_keys
                 << ", bytes=" << dfs_success_bytes
                 << ", latency_us=" << dfs_read_latency_us;
+    };
+
+    // Only mixed batches need a second waiter. Each path owns distinct
+    // result slots, and all destination buffers stay live through the join.
+    std::future<void> kvcs_done;
+    if (!dfs_reads.empty()) {
+        if (kvcs_worker_ && !pending_transfers.empty()) {
+            try {
+                kvcs_done = std::async(std::launch::async, read_dfs);
+            } catch (const std::system_error& e) {
+                LOG(WARNING) << "Falling back to serial KVCS GET: " << e.what();
+                kvcs_done = std::async(std::launch::deferred, read_dfs);
+            }
+        } else {
+            read_dfs();
+        }
     }
 
-    // Wait for all transfers to complete
-    for (auto& [index, key, future, stored_replica, cache_used] :
-         pending_transfers) {
-        ErrorCode result = future.get();
-
-        // Release the cache block after transfer completes (memcpy is done)
-        if (hot_cache_ && cache_used) {
-            hot_cache_->ReleaseHotKey(key);
-        }
+    auto finish_transfer = [&](auto& transfer) {
+        auto& [index, key, future, stored_replica, cache_used] = transfer;
+        const auto result = future.get();
+        const bool expired = query_results[index].IsLeaseExpired();
+        if (hot_cache_ && cache_used) hot_cache_->ReleaseHotKey(key);
         if (result != ErrorCode::OK) {
             LOG(ERROR) << "Transfer failed for key: " << key
                        << " with error: " << static_cast<int>(result);
             results[index] = tl::unexpected(result);
-        } else {
-            VLOG(1) << "Transfer completed successfully for key: " << key;
-
-            auto slices_it = slices.find(key);
-            if (slices_it == slices.end()) {
-                results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            auto checksum_result = VerifyObjectChecksum(
-                key, slices_it->second, calculate_total_size(stored_replica),
-                query_results[index].object_checksum);
-            if (!checksum_result) {
-                results[index] = tl::unexpected(checksum_result.error());
-                continue;
-            }
-            results[index] = {};
-
-            // Frequency admission: only promote frequently accessed keys.
-            // Skip when cache was used (data served from local cache).
-            if (hot_cache_) {
-                auto slices_it = slices.find(key);
-                if (slices_it != slices.end() &&
-                    ShouldAdmitToHotCache(key, cache_used)) {
-                    ProcessSlicesAsync(key, slices_it->second, stored_replica);
-                }
-            }
+            return;
         }
-    }
-
-    // As lease expired is a rare case, we check all the results with the same
-    // time_point to avoid too many syscalls
-    std::chrono::steady_clock::time_point now =
-        std::chrono::steady_clock::now();
-    for (size_t i = 0; i < object_keys.size(); ++i) {
-        if (results[i].has_value() && query_results[i].IsLeaseExpired(now)) {
+        VLOG(1) << "Transfer completed successfully for key: " << key;
+        const auto& dst = destinations.at(key);
+        auto checksum =
+            VerifyObjectChecksum(key, dst, calculate_total_size(stored_replica),
+                                 query_results[index].object_checksum);
+        if (!checksum) {
+            results[index] = tl::unexpected(checksum.error());
+        } else if (expired) {
             LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                         << object_keys[i];
-            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                         << key;
+            results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+        } else if (hot_cache_ && ShouldAdmitToHotCache(key, cache_used)) {
+            ProcessSlicesAsync(key, dst, stored_replica);
         }
+    };
+
+    // Avoid spinning on one transport while KVCS is in flight. Drain ready
+    // transfers first so a slow peer cannot age the other peers' leases.
+    if (kvcs_done.valid()) {
+        do {
+            std::erase_if(pending_transfers, [&](auto& transfer) {
+                if (!std::get<2>(transfer).isReady()) return false;
+                finish_transfer(transfer);
+                return true;
+            });
+        } while (!pending_transfers.empty() &&
+                 kvcs_done.wait_for(std::chrono::microseconds(100)) ==
+                     std::future_status::timeout);
     }
+    for (auto& transfer : pending_transfers) finish_transfer(transfer);
+    if (kvcs_done.valid()) kvcs_done.get();
 
     auto us_batch_get = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0_batch_get)
@@ -2082,15 +2113,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         VLOG(1) << "BatchGet completed for " << object_keys.size() << " keys";
     }
     if (kvcs_worker_) {
-        for (size_t j = 0; j < dfs_read_indices.size(); ++j) {
-            auto i = dfs_read_indices[j];
+        for (const auto& [i, replica] : dfs_reads) {
             // A caller abandoning a read says nothing about EFC health.
             if (!results[i] &&
                 results[i].error() == ErrorCode::KVCS_GET_BUDGET_EXHAUSTED) {
                 results[i] = tl::unexpected(ErrorCode::RPC_TIMEOUT);
                 continue;
             }
-            kvcs_worker_->Read(object_keys[i], dfs_read_replicas[j],
+            kvcs_worker_->Read(object_keys[i], replica,
                                results[i] ? ErrorCode::OK : results[i].error());
         }
     }

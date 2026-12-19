@@ -17,8 +17,7 @@ class KvcsWorker final {
     bool Allowed() const;
     bool Sync() const { return sync_; }
     bool ParallelGet() const { return parallel_get_; }
-    int64_t GetDeadlineNs(std::chrono::steady_clock::time_point start,
-                          std::chrono::steady_clock::time_point lease) const;
+    int64_t GetDeadlineNs(std::chrono::steady_clock::time_point start) const;
     void Record(ErrorCode status);
     void RememberSession(const std::string& key, const KvcsFence& fence);
     std::vector<tl::expected<void, ErrorCode>> FinishSessions(

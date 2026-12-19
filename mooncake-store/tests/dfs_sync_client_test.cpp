@@ -99,6 +99,8 @@ class TestDiskDriver final : public KvcsDriver {
                            int64_t deadline_ns) override {
         reads += requests.size();
         last_deadline_ns = deadline_ns;
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(get_delay_ms.load()));
         if (auto error = get_error.load(); error != ErrorCode::OK)
             return KvcsIoResults(requests.size(), tl::unexpected(error));
         std::lock_guard lock(mutex_);
@@ -124,6 +126,7 @@ class TestDiskDriver final : public KvcsDriver {
     }
     std::atomic<int> reads = 0;
     std::atomic<int64_t> last_deadline_ns = 0;
+    std::atomic<int> get_delay_ms = 0;
     std::atomic<ErrorCode> get_error = ErrorCode::OK;
     std::atomic<int> puts = 0;
     std::atomic<int> deletes = 0;
@@ -452,7 +455,61 @@ TEST_P(KvcsMultiBufferGetTest, DuplicateKeyPromotedDuringBatchQuery) {
 INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,
                          ::testing::Values("", "true", "false"));
 
-TEST_F(KvcsTieringClientTest, ForegroundDeadlineUsesBudgetAndEarliestLease) {
+TEST_F(KvcsTieringClientTest, ForegroundReadsCanOutliveTheLookupLease) {
+    using namespace std::chrono;
+    std::vector<std::string> values{"aa", "bb"};
+    auto src = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("hot", src[0], DfsConfig()));
+    ASSERT_TRUE(writer_->Put("cold", src[1], DfsOnlyConfig()));
+    auto hot = writer_->Query("hot"), cold = QueryDfsOnly("cold");
+    ASSERT_TRUE(hot && cold);
+    std::array<char, 4> data{};
+    std::unordered_map<std::string, std::vector<Slice>> dst{
+        {"hot", {{data.data(), 2}}}, {"cold", {{data.data() + 2, 2}}}};
+    disk_->get_delay_ms = 350;
+    const auto expiry = steady_clock::now() + milliseconds(250);
+    QueryResult memory(std::vector(hot->replicas), expiry,
+                       hot->object_checksum);
+    QueryResult kvcs(std::vector(cold->replicas), expiry,
+                     cold->object_checksum);
+    auto result = writer_->BatchGet({"hot", "cold"}, {memory, kvcs}, dst, true);
+    ASSERT_TRUE(memory.IsLeaseExpired());
+    EXPECT_TRUE(result[0]);
+    EXPECT_TRUE(result[1]);
+    EXPECT_EQ(disk_->last_deadline_ns, 0);
+    EXPECT_EQ(std::string_view(data.data(), 4), "aabb");
+
+    auto stale = writer_->BatchGet({"hot", "cold"}, {memory, kvcs}, dst);
+    for (const auto& item : stale) {
+        ASSERT_FALSE(item);
+        EXPECT_EQ(item.error(), ErrorCode::LEASE_EXPIRED);
+    }
+    if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+        ASSERT_TRUE(memory.object_checksum);
+        QueryResult corrupt(std::vector(memory.replicas), expiry,
+                            *memory.object_checksum ^ uint64_t{1});
+        auto single = writer_->Get("hot", corrupt, dst["hot"]);
+        ASSERT_FALSE(single);
+        EXPECT_EQ(single.error(), ErrorCode::CHECKSUM_MISMATCH);
+        auto batch = writer_->BatchGet({"hot"}, {corrupt}, dst);
+        ASSERT_FALSE(batch[0]);
+        EXPECT_EQ(batch[0].error(), ErrorCode::CHECKSUM_MISMATCH);
+    }
+    auto expired = writer_->Get("cold", kvcs, dst["cold"]);
+    ASSERT_FALSE(expired);
+    EXPECT_EQ(expired.error(), ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(disk_->reads, 1);
+
+    data.fill(0);
+    QueryResult fresh(std::vector(cold->replicas),
+                      steady_clock::now() + milliseconds(250),
+                      cold->object_checksum);
+    EXPECT_TRUE(writer_->Get("cold", fresh, dst["cold"]));
+    EXPECT_TRUE(fresh.IsLeaseExpired());
+    EXPECT_EQ(std::string_view(data.data() + 2, 2), "bb");
+}
+
+TEST_F(KvcsTieringClientTest, ForegroundDeadlineUsesOnlyTheConfiguredBudget) {
     using namespace std::chrono;
     SetEnv("MOONCAKE_KVCS_GET_TIMEOUT_MS", "500");
     writer_->SetDfsStorageBackend(backend_);
@@ -475,8 +532,9 @@ TEST_F(KvcsTieringClientTest, ForegroundDeadlineUsesBudgetAndEarliestLease) {
     };
     auto mixed = writer_->BatchGet(keys, {long_lease, short_lease}, dst);
     ASSERT_TRUE(mixed[0] && mixed[1]);
-    EXPECT_EQ(disk_->last_deadline_ns,
-              ns(short_lease.lease_timeout - milliseconds(10)));
+    EXPECT_GE(disk_->last_deadline_ns, ns(start + milliseconds(500)));
+    EXPECT_LE(disk_->last_deadline_ns,
+              ns(steady_clock::now() + milliseconds(500)));
 
     QueryResult expired({b->replicas.front()}, start, b->object_checksum);
     const auto before = steady_clock::now();

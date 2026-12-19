@@ -26,6 +26,7 @@ MODE = os.getenv("MODE", "kvcs")
 HA = ("log", "snapshot")
 VALUE = bytes(range(256)) * 256
 RPC_TIMEOUT: int = -901
+MIXED_LEASE_MS = 5000
 
 
 def mixed_value(key: str) -> bytes:
@@ -73,7 +74,7 @@ def master() -> None:
         f"--metrics_host={ip}",
         "--metrics_port=9003",
         "--enable_metric_reporting=true",
-        f"--default_kv_lease_ttl={5000 if MODE == 'mixed' else 200}",
+        f"--default_kv_lease_ttl={MIXED_LEASE_MS if MODE == 'mixed' else 200}",
     ]
     if MODE in HA:
         args += [
@@ -392,6 +393,7 @@ def overlap() -> None:
                 log = Path(LOG.name)
                 offset = log.stat().st_size
                 submitted = f"Submitted transfer for key {hot}".encode()
+                completed = f"Transfer completed successfully for key: {hot}".encode()
                 # Hold both tiers until MEMORY is in flight, then release only KVCS.
                 with paused("b"):
                     with paused("efc-a"):
@@ -399,18 +401,34 @@ def overlap() -> None:
                         wait(lambda: submitted in log.read_bytes()[offset:], 2)
                     if not serial:
                         wait(lambda: gets("a", cold) == before + 1, 2)
+                        wait(
+                            lambda: b"DFS batch read finished"
+                            in log.read_bytes()[offset:],
+                            2,
+                        )
                     during = gets("a", cold) - before
                     assert during == int(not serial) and not pending.done(), during
                 pending.result(timeout=5)
                 wait(lambda: gets("a", cold) == before + 1)
                 events = log.read_bytes()[offset:]
-                memory_done = events.index(b"Transfer completed successfully for key:")
+                memory_done = events.index(completed)
                 kvcs_done = events.index(b"DFS batch read finished")
                 assert (memory_done < kvcs_done) == serial
                 mode = "serial" if serial else "default"
                 print(
                     f"PASS {mode} KVCS reads while MEMORY paused={during}", flush=True
                 )
+
+                # Both reads must succeed even if KVCS outlives the lookup lease.
+                offset = log.stat().st_size
+                with paused("efc-a"):
+                    pending = pool.submit(read, "mixed", [hot, cold])
+                    wait(lambda: completed in log.read_bytes()[offset:], 2)
+                    time.sleep(MIXED_LEASE_MS / 1000 + 0.2)
+                    assert not pending.done()
+                pending.result(timeout=5)
+                wait(lambda: gets("a", cold) == before + 2)
+                print(f"PASS {mode} mixed GET across lease expiry", flush=True)
 
 
 def cold():
