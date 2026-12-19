@@ -2,7 +2,6 @@
 
 import base64
 import contextlib
-import ctypes
 import fnmatch
 import json
 import os
@@ -16,7 +15,6 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -25,12 +23,6 @@ HERE = Path(__file__).resolve().parent
 MODE = os.getenv("MODE", "kvcs")
 HA = ("log", "snapshot")
 VALUE = bytes(range(256)) * 256
-RPC_TIMEOUT: int = -901
-
-
-def mixed_value(key: str) -> bytes:
-    tag = key.encode()
-    return tag + VALUE[len(tag) : -len(tag)] + tag
 
 
 def wait(check, timeout=30):
@@ -61,7 +53,7 @@ def setup():
     return ip
 
 
-def master() -> None:
+def master():
     if os.environ["MOONCAKE_HOST_ID"] == "b" and MODE not in HA:
         os.execlp("sleep", "sleep", "infinity")
     ip = setup()
@@ -73,7 +65,7 @@ def master() -> None:
         f"--metrics_host={ip}",
         "--metrics_port=9003",
         "--enable_metric_reporting=true",
-        f"--default_kv_lease_ttl={5000 if MODE == 'mixed' else 200}",
+        "--default_kv_lease_ttl=200",
     ]
     if MODE in HA:
         args += [
@@ -98,7 +90,7 @@ def master() -> None:
     os.execvp(args[0], args)
 
 
-def client(node: str, memory: str) -> None:
+def client(node, memory):
     # Keep native logs off the JSON pipe.
     output = os.fdopen(os.dup(1), "w", buffering=1)
     os.dup2(2, 1)
@@ -107,7 +99,7 @@ def client(node: str, memory: str) -> None:
 
     s = store.MooncakeDistributedStore()
     master_addr = socket.gethostbyname(node) + ":50051"
-    options: dict[str, str | bool] = {}
+    options = {}
     if MODE == "ssd" and int(memory):
         os.environ["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"] = (
             "file_per_key_storage_backend"
@@ -153,41 +145,14 @@ def client(node: str, memory: str) -> None:
             n += 1
         return n
 
-    def mixed_get(keys: list[str], timeout: bool) -> None:
-        size = len(VALUE)
-        half = size // 2
-        buf = ctypes.create_string_buffer(len(keys) * size)
-        ptr = ctypes.addressof(buf)
-        addrs = [
-            [ptr + i * half, ptr + (i + len(keys)) * half] for i in range(len(keys))
-        ]
-        assert s.register_buffer(ptr, len(buf)) == 0
-        try:
-            result = s.batch_get_into_multi_buffers(
-                keys, addrs, [[half, half]] * len(keys)
-            )
-            assert len(result) == len(keys), result
-            for i, k in enumerate(keys):
-                expired = timeout and i > 0
-                assert result[i] == (RPC_TIMEOUT if expired else size), (k, result)
-                data = b"".join(ctypes.string_at(p, half) for p in addrs[i])
-                assert data == (bytes(size) if expired else mixed_value(k)), k
-        finally:
-            assert s.unregister_buffer(ptr) == 0
-
     for line in sys.stdin:
         op, key, *args = json.loads(line)
-        if op in ("put", "reject", "put_mixed"):
+        if op in ("put", "reject"):
             cfg = store.ReplicateConfig()
             cfg.replica_num, cfg.dfs_replica_num = args[:2]
             if len(args) > 2:
                 cfg.dfs_soft_pin_ttl_ms = args[2]
-            value = mixed_value(key) if op == "put_mixed" else VALUE
-            assert s.put(key, value, cfg) == (-1601 if op == "reject" else 0), key
-        elif op in ("mixed", "timeout"):
-            mixed_get(key, op == "timeout")
-            print("true", file=output)
-            continue
+            assert s.put(key, VALUE, cfg) == (-1601 if op == "reject" else 0), key
         elif op == "mode":
             url = f"http://{node}:9003/api/v1/kvcs/circuit_breaker?mode={key}"
             with urllib.request.urlopen(
@@ -246,11 +211,8 @@ def admin(node, path="health"):
     ).decode()
 
 
-def start(mode: str, *nodes: str) -> None:
-    if (
-        os.getenv("MODE") in (*HA, "kvcs", "pressure", "mixed")
-        and mode != os.environ["MODE"]
-    ):
+def start(mode, *nodes):
+    if os.getenv("MODE") in (*HA, "kvcs", "pressure") and mode != os.environ["MODE"]:
         with (folder / (os.environ["MODE"] + "-masters.log")).open("ab") as out:
             sp.run([*COMMAND, "logs", "a", "b"], stdout=out, timeout=30, check=True)
     os.environ["MODE"] = mode
@@ -267,14 +229,11 @@ def start(mode: str, *nodes: str) -> None:
 
 
 @contextlib.contextmanager
-def peer(
-    node: str, memory: int = 0, leader: str = "a", **env: str | int
-) -> Iterator[Callable[..., str | bool | None]]:
+def peer(node, memory=0, leader="a"):
     args = [
         *COMMAND,
         "exec",
         "-T",
-        *(f"--env={name}={value}" for name, value in env.items()),
         node,
         "python3",
         "/test.py",
@@ -283,7 +242,6 @@ def peer(
         str(memory),
     ]
     with sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, stderr=LOG, text=True) as proc:
-        assert proc.stdin is not None
         killed = False
 
         def call(op, key, *params):
@@ -365,52 +323,6 @@ def gets(node, key):
         b"batch done:" in row and b"batch_id=G-" in row and tag in row
         for row in compose("logs", "efc-" + node).splitlines()
     )
-
-
-@contextlib.contextmanager
-def paused(service: str) -> Iterator[None]:
-    compose("pause", service)
-    try:
-        yield
-    finally:
-        compose("unpause", service)
-
-
-def overlap() -> None:
-    start("mixed", "a", "b")
-    hot, cold = PROJECT + "-memory", PROJECT + "-remote"
-    with peer("b", 32) as put, ThreadPoolExecutor(1) as pool:
-        assert put("put_mixed", hot, 1, 1) == "KM"
-        assert put("put_mixed", cold, 0, 1) == "K"
-        assert wait(lambda: location(encoded(cold))) == "efc-b"
-        for serial in (False, True):
-            env = {"MOONCAKE_KVCS_PARALLEL_GET": "false"} if serial else {}
-            with peer("a", 0, GLOG_vmodule="client_service=1", **env) as read:
-                before = gets("a", cold) + 1
-                read("mixed", [hot, cold])
-                wait(lambda: gets("a", cold) == before)
-                log = Path(LOG.name)
-                offset = log.stat().st_size
-                submitted = f"Submitted transfer for key {hot}".encode()
-                # Hold both tiers until MEMORY is in flight, then release only KVCS.
-                with paused("b"):
-                    with paused("efc-a"):
-                        pending = pool.submit(read, "mixed", [hot, cold])
-                        wait(lambda: submitted in log.read_bytes()[offset:], 2)
-                    if not serial:
-                        wait(lambda: gets("a", cold) == before + 1, 2)
-                    during = gets("a", cold) - before
-                    assert during == int(not serial) and not pending.done(), during
-                pending.result(timeout=5)
-                wait(lambda: gets("a", cold) == before + 1)
-                events = log.read_bytes()[offset:]
-                memory_done = events.index(b"Transfer completed successfully for key:")
-                kvcs_done = events.index(b"DFS batch read finished")
-                assert (memory_done < kvcs_done) == serial
-                mode = "serial" if serial else "default"
-                print(
-                    f"PASS {mode} KVCS reads while MEMORY paused={during}", flush=True
-                )
 
 
 def cold():
@@ -549,71 +461,6 @@ def breaker():
         a("remove", cold_key)
 
 
-def get_timeout() -> None:
-    start("mixed", "a", "b")
-    # One reporting node and more than the 20 calls required for auto isolation.
-    cold = [f"{PROJECT}-timeout-{i}" for i in range(24)]
-    with peer("b") as put:
-        for key in cold:
-            assert put("put_mixed", key, 0, 1) == "K"
-    assert wait(lambda: location(encoded(cold[0]))) == "efc-b"
-
-    def check_healthy(read: Callable[..., str | bool | None], marker: str) -> None:
-        # The offload completes only after the worker reports the timeouts.
-        assert read("put", marker, 1, 0) in ("M", "KM")
-        wait(lambda: read("state", marker) == "KM", 5)
-        assert read("state", cold[0]) == "K"
-
-    # A single SDK batch can hit the 1 ms ring guard before any disk I/O.
-    with peer(
-        "a",
-        32,
-        MOONCAKE_KVCS_GET_TIMEOUT_MS=1,
-        MOONCAKE_KVCS_MAX_KEYS_PER_BATCH=len(cold),
-    ) as read:
-        hot = PROJECT + "-short"
-        assert read("put_mixed", hot, 1, 1) == "KM"
-        read("mode", "auto")
-        read("timeout", [hot, *cold])
-        check_healthy(read, hot + "-marker")
-        assert not gets("a", cold[0])
-        assert b"KVCS isolated=1" not in compose("logs", "a")
-        read("mode", "off")
-        print("PASS 1 ms foreground budget without isolation or EFC reads", flush=True)
-
-    for cause, budget, operation in (("foreground", 200, 3000), ("sdk", 3000, 200)):
-        hot = PROJECT + "-" + cause
-        with peer(
-            "a",
-            32,
-            MOONCAKE_KVCS_GET_TIMEOUT_MS=budget,
-            MOONCAKE_KVCS_OPERATION_TIMEOUT_MS=operation,
-        ) as read:
-            assert read("put_mixed", hot, 1, 1) == "KM"
-            read("mixed", [hot, cold[0]])
-            before = gets("a", cold[1])
-            read("mode", "auto")
-            with paused("efc-a"):
-                begin = time.monotonic()
-                read("timeout", [hot, *cold])
-                elapsed = time.monotonic() - begin
-            assert 0.15 <= elapsed < 2, elapsed
-            wait(lambda: gets("a", cold[1]) > before)
-            if cause == "foreground":
-                check_healthy(read, PROJECT + "-marker")
-                read("mixed", [hot, *cold])
-            else:
-                wait(lambda: not read("state", cold[0]), 5)
-                assert read("state", hot) == "M"
-            isolated = b"KVCS isolated=1" in compose("logs", "a")
-            assert isolated == (cause == "sdk"), cause
-            read("mode", "off")
-            print(
-                f"PASS {cause} timeout in {elapsed:.3f}s isolated={isolated}",
-                flush=True,
-            )
-
-
 def failover(mode):
     start(mode, "etcd", "a")
     start(mode, "b")
@@ -711,7 +558,7 @@ def groups(stages):
         "dfs_sync_client",
         "*.FailedQueriesNeverDeleteExistingObjects *.MixedUpsertOnlyWritesMisses *.BatchSyncAndImmutableUpsert",
     )
-    test = group(3, "offload, shutdown and mixed GET overlap")
+    test = group(3, "offload and shutdown")
     test(
         "kvcs_object_storage_adapter",
         "KvcsBatchWindowTest.* *.OfficialMockWorkerDefaultsAndOverrides *.OfficialMockWindowedRead *.OfficialMockWindowedWrite *.ValidatesWriteWindowIndependently *.RejectsInvalidReadWindow",
@@ -722,11 +569,9 @@ def groups(stages):
     )
     test(
         "dfs_sync_client",
-        "*.WorkerHonors* *.SyncSwitch* *.CloseUnmounts* *.CloseDrains* "
-        "ParallelGet/KvcsMultiBufferGetTest.*",
+        "*.WorkerHonors* *.SyncSwitch* *.CloseUnmounts* *.CloseDrains*",
     )
     departure()
-    overlap()
     test = group(4, "eviction and promotion")
     test("master_service", "*.KvcsCapacityWatermark* *.KvcsPromotes*")
     test("dfs_sync_client", "*.AsyncOffloadSurvives*")
@@ -737,11 +582,10 @@ def groups(stages):
     test("master_service", "*.KvcsLateFinalize* *.KvcsMiss* *.KvcsOldDelete*")
     test("dfs_sync_client", "*.RemoveDuringOffload*")
     reconcile()
-    test = group(7, "circuit breaker and GET timeouts")
+    test = group(7, "circuit breaker")
     test("master_service", "*.KvcsAuto* *.KvcsForceOpen* *.KvcsTwoNodes*")
-    test("dfs_sync_client", "*.TimeoutPreserves* KvcsTieringClientTest.Foreground*")
+    test("dfs_sync_client", "*.TimeoutPreserves*")
     breaker()
-    get_timeout()
     test = group(8, "HA and OpLog")
     test("master_service", "*.KvcsRecovers* *.KvcsStandbyRestore* *.KvcsStorageMode*")
     test(
@@ -829,11 +673,8 @@ def main():
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
-    if sys.argv[1:] == ["master"]:
-        master()
-    elif len(sys.argv) > 1:
-        assert sys.argv[1] == "client"
-        client(*sys.argv[2:])
+    if len(sys.argv) > 1:
+        {"master": master, "client": client}[sys.argv[1]](*sys.argv[2:])
     else:
         PROJECT = "mc-kvcs-" + secrets.token_hex(4)
         COMMAND = ["docker", "compose", "-p", PROJECT, "-f", str(HERE / "compose.yaml")]

@@ -1,6 +1,5 @@
 #include "storage/kvcs_worker.h"
 
-#include <algorithm>
 #include <array>
 #include <cstring>
 #include "client_service.h"
@@ -58,10 +57,6 @@ KvcsWorker::KvcsWorker(Client& owner)
     : owner_(owner),
       sync_(Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_SYNC_WRITE,
                             false)),
-      parallel_get_(Environ::ReadOr(
-          KvcsEnvironmentVariables::MOONCAKE_KVCS_PARALLEL_GET, true)),
-      get_timeout_(Environ::ReadOr(
-          KvcsEnvironmentVariables::MOONCAKE_KVCS_GET_TIMEOUT_MS, uint32_t{0})),
       thread_() {
     KvcsExchange initial;
     initial.node = owner_.host_id_;
@@ -78,17 +73,6 @@ KvcsWorker::~KvcsWorker() {
 }
 bool KvcsWorker::Allowed() const {
     return !isolated_ && (!enabled_ || Tick() < expires_);
-}
-int64_t KvcsWorker::GetDeadlineNs(
-    std::chrono::steady_clock::time_point start,
-    std::chrono::steady_clock::time_point lease) const {
-    using namespace std::chrono;
-    // Reserve time for checksum and lease validation after the read.
-    auto deadline = lease - std::min((lease - start) / 10,
-                                     steady_clock::duration(milliseconds(10)));
-    if (get_timeout_.count())
-        deadline = std::min(deadline, start + get_timeout_);
-    return duration_cast<nanoseconds>(deadline.time_since_epoch()).count();
 }
 void KvcsWorker::Record(ErrorCode status) {
     if (status == ErrorCode::OBJECT_NOT_FOUND ||

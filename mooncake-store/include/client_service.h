@@ -764,7 +764,6 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
-    bool ParallelKvcsGet() const;
     void StopKvcsWorker();
 
     /**

@@ -1794,7 +1794,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     };
     std::unordered_map<std::string, TargetReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
-    auto kvcs_lease = std::chrono::steady_clock::time_point::max();
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
@@ -1849,13 +1848,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 }
                 results[i] = tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
                 continue;
-            }
-            if (kvcs_worker_) {
-                if (query_result.IsLeaseExpired(t0_batch_get)) {
-                    results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
-                    continue;
-                }
-                kvcs_lease = std::min(kvcs_lease, query_result.lease_timeout);
             }
             const auto& desc = replica.get_dfs_descriptor();
             dfs_read_requests.push_back(
@@ -1938,11 +1930,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     if (!dfs_read_requests.empty()) {
         auto* dfs_metric = GetDfsMetricPtr();
         const auto dfs_read_start = std::chrono::steady_clock::now();
-        const auto deadline =
-            kvcs_worker_ ? kvcs_worker_->GetDeadlineNs(t0_batch_get, kvcs_lease)
-                         : 0;
-        auto dfs_results =
-            dfs_storage_backend_->BatchRead(dfs_read_requests, deadline);
+        auto dfs_results = dfs_storage_backend_->BatchRead(dfs_read_requests);
         const auto dfs_read_latency_us = elapsed_us_since(dfs_read_start);
         int64_t dfs_success_keys = 0;
         uint64_t dfs_success_bytes = 0;
@@ -2084,12 +2072,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     if (kvcs_worker_) {
         for (size_t j = 0; j < dfs_read_indices.size(); ++j) {
             auto i = dfs_read_indices[j];
-            // A caller abandoning a read says nothing about EFC health.
-            if (!results[i] &&
-                results[i].error() == ErrorCode::KVCS_GET_BUDGET_EXHAUSTED) {
-                results[i] = tl::unexpected(ErrorCode::RPC_TIMEOUT);
-                continue;
-            }
             kvcs_worker_->Read(object_keys[i], dfs_read_replicas[j],
                                results[i] ? ErrorCode::OK : results[i].error());
         }
@@ -4562,10 +4544,6 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
     const std::vector<OffloadTaskItem>& tasks,
     const std::vector<StorageObjectMetadata>& metadatas) {
     return master_client_.NotifyOffloadSuccess(client_id_, tasks, metadatas);
-}
-
-bool Client::ParallelKvcsGet() const {
-    return kvcs_worker_ && kvcs_worker_->ParallelGet();
 }
 
 void Client::StopKvcsWorker() { kvcs_worker_.reset(); }

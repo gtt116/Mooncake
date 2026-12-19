@@ -773,7 +773,7 @@ DistributedStorageBackend::BatchWrite(
 }
 
 std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
-    const std::vector<DfsReadRequest>& requests, int64_t deadline_ns) {
+    const std::vector<DfsReadRequest>& requests) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
 
     if (!initialized_) {
@@ -816,8 +816,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             request_indices.push_back(index);
         }
 
-        auto object_results = object_storage_adapter_->GetBatchWithDeadline(
-            object_requests, deadline_ns);
+        auto object_results =
+            object_storage_adapter_->GetBatch(object_requests);
         if (object_results.size() != object_requests.size()) {
             for (size_t index : request_indices) {
                 results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

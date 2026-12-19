@@ -85,7 +85,7 @@ class DistributedStorageBackend : public StorageBackendInterface {
         const std::vector<DfsWriteRequest>& requests);
 
     std::vector<tl::expected<void, ErrorCode>> BatchRead(
-        const std::vector<DfsReadRequest>& requests, int64_t deadline_ns = 0);
+        const std::vector<DfsReadRequest>& requests);
 
     ObjectStorageIoResults BatchDeleteObjects(
         std::span<const std::string> logical_keys);

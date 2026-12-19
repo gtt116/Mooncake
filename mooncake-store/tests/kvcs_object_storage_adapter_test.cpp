@@ -74,8 +74,7 @@ class MemoryDriver final : public KvcsDriver {
         return results;
     }
 
-    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
-                           int64_t) override {
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
         KvcsIoResults results;
         for (const auto& request : requests) {
             auto it = values_.find(request.logical_key);
@@ -152,15 +151,6 @@ class ScopedEfcEnvironment {
 
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
-}
-
-TEST(KvcsBatchWindowTest, ForegroundTimeoutIncludesSdkMinimumWait) {
-    EXPECT_EQ(KvcsReadTimeout(true, 1'000'001), ErrorCode::RPC_TIMEOUT);
-    EXPECT_EQ(KvcsReadTimeout(true, 1'000'000),
-              ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
-    EXPECT_EQ(KvcsReadTimeout(true, -1), ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
-    EXPECT_EQ(KvcsReadTimeout(false, 1'000'000), ErrorCode::RPC_TIMEOUT);
-    EXPECT_EQ(KvcsReadTimeout(false, 0), ErrorCode::RPC_TIMEOUT);
 }
 
 TEST(KvcsBatchWindowTest, ReadAndWriteRespectWidthAndSharedDeadline) {
@@ -616,17 +606,6 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
     EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(results[3].error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(output, (std::array<char, 6>{'a', 0, 'c', 0, 'e', 'f'}));
-
-    output.fill(0);
-    const auto expired = adapter.GetBatchWithDeadline(gets, 1);
-    ASSERT_EQ(expired.size(), gets.size());
-    for (size_t i = 0; i < expired.size(); ++i) {
-        ASSERT_FALSE(expired[i]);
-        EXPECT_EQ(expired[i].error(),
-                  i == 1 ? ErrorCode::INVALID_PARAMS
-                         : ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
-        EXPECT_EQ(output[i], 0);
-    }
 }
 
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {

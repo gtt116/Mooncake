@@ -16,14 +16,6 @@
 
 namespace mooncake {
 
-inline ErrorCode KvcsReadTimeout(bool budget_limited, int64_t remaining_ns) {
-    // The SDK ring worker rejects reads with 1 ms or less left.
-    constexpr int64_t kMinWaitNs = 1'000'000;
-    return budget_limited && remaining_ns <= kMinWaitNs
-               ? ErrorCode::KVCS_GET_BUDGET_EXHAUSTED
-               : ErrorCode::RPC_TIMEOUT;
-}
-
 class KvcsBatchWindow {
    public:
     explicit KvcsBatchWindow(size_t width) : width_(width) {}
@@ -34,8 +26,7 @@ class KvcsBatchWindow {
     template <typename Submit>
     void Run(std::span<const KvcsIoRequest> destinations,
              std::span<const size_t> indices, size_t batch_size,
-             int64_t deadline_ns, KvcsIoResults& results, Submit&& submit,
-             ErrorCode timeout = ErrorCode::RPC_TIMEOUT) {
+             int64_t deadline_ns, KvcsIoResults& results, Submit&& submit) {
         if (indices.empty()) return;
         const auto batches = 1 + (indices.size() - 1) / batch_size;
         std::atomic<size_t> next{0};
@@ -45,7 +36,7 @@ class KvcsBatchWindow {
                     next.fetch_add(batch_size, std::memory_order_relaxed);
                 if (begin >= indices.size()) return;
                 const auto count = std::min(batch_size, indices.size() - begin);
-                auto error = timeout;
+                auto error = ErrorCode::RPC_TIMEOUT;
                 const auto now =
                     std::chrono::steady_clock::now().time_since_epoch();
                 if (std::chrono::duration_cast<std::chrono::nanoseconds>(now)

@@ -29,9 +29,6 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
                                         void* buf, size_t len) override;
     std::vector<tl::expected<size_t, ErrorCode>> GetBatch(
         const std::vector<ObjectGetRequest>& requests) override;
-    std::vector<tl::expected<size_t, ErrorCode>> GetBatchWithDeadline(
-        const std::vector<ObjectGetRequest>& requests,
-        int64_t deadline_ns) override;
     tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) override;
     tl::expected<void, ErrorCode> Delete(
