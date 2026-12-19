@@ -105,7 +105,8 @@ class KvcsWatermarkDriver final : public KvcsDriver {
     KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) override {
         return Errors(requests.size(), ErrorCode::NOT_SUPPORTED);
     }
-    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) override {
+    KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
+                           int64_t) override {
         return Errors(requests.size(), ErrorCode::NOT_SUPPORTED);
     }
     KvcsIoResults BatchDelete(std::span<const ObjectKey> keys) override {

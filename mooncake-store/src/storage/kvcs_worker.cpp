@@ -57,6 +57,10 @@ KvcsWorker::KvcsWorker(Client& owner)
     : owner_(owner),
       sync_(Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_SYNC_WRITE,
                             false)),
+      parallel_get_(Environ::ReadOr(
+          KvcsEnvironmentVariables::MOONCAKE_KVCS_PARALLEL_GET, true)),
+      get_timeout_(Environ::ReadOr(
+          KvcsEnvironmentVariables::MOONCAKE_KVCS_GET_TIMEOUT_MS, uint32_t{0})),
       thread_() {
     KvcsExchange initial;
     initial.node = owner_.host_id_;
@@ -73,6 +77,13 @@ KvcsWorker::~KvcsWorker() {
 }
 bool KvcsWorker::Allowed() const {
     return !isolated_ && (!enabled_ || Tick() < expires_);
+}
+int64_t KvcsWorker::GetDeadlineNs(
+    std::chrono::steady_clock::time_point start) const {
+    using namespace std::chrono;
+    if (!get_timeout_.count()) return 0;
+    return duration_cast<nanoseconds>((start + get_timeout_).time_since_epoch())
+        .count();
 }
 void KvcsWorker::Record(ErrorCode status) {
     if (status == ErrorCode::OBJECT_NOT_FOUND ||

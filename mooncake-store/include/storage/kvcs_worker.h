@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -15,6 +16,8 @@ class KvcsWorker final {
     ~KvcsWorker();
     bool Allowed() const;
     bool Sync() const { return sync_; }
+    bool ParallelGet() const { return parallel_get_; }
+    int64_t GetDeadlineNs(std::chrono::steady_clock::time_point start) const;
     void Record(ErrorCode status);
     void RememberSession(const std::string& key, const KvcsFence& fence);
     std::vector<tl::expected<void, ErrorCode>> FinishSessions(
@@ -29,6 +32,8 @@ class KvcsWorker final {
     bool Copy(const KvcsTask& task, void* staging, bool publish);
     Client& owner_;
     bool sync_;
+    bool parallel_get_;
+    std::chrono::milliseconds get_timeout_;
     std::mutex mutex_;
     KvcsExchange pending_;
     std::unordered_map<std::string, KvcsFence> sessions_;

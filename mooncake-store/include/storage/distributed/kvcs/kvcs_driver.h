@@ -77,7 +77,8 @@ class KvcsDriver {
                              tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
     }
     virtual KvcsIoResults BatchPut(std::span<const KvcsIoRequest> requests) = 0;
-    virtual KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests) = 0;
+    virtual KvcsIoResults BatchGet(std::span<const KvcsIoRequest> requests,
+                                   int64_t deadline_ns = 0) = 0;
     virtual KvcsIoResults BatchDelete(
         std::span<const ObjectKey> logical_keys) = 0;
 };
