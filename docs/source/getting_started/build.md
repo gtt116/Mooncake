@@ -385,6 +385,20 @@ worker to the node associated with its memory region. The mmap arena keeps its
 eager population behavior; set `MC_DISABLE_MMAP_ARENA=1` if an arena was
 otherwise enabled and deferred direct-mmap population is desired.
 
+### Build a PPU image with KVCS
+
+The PPU image uses the [Alibaba Cloud PPU SDK 2.2.2 base image](https://help.aliyun.com/zh/document_detail/3187406.html) (Linux amd64, Ubuntu 24.04, Python 3.12). It builds the Mooncake wheel from the checked-out source and keeps the base image's eRDMA userspace libraries and provider. Build on a Linux amd64 host from the repository root:
+
+```bash
+git submodule update --init extern/pybind11
+docker build --platform linux/amd64 -f docker/kvcs-ppu.Dockerfile \
+  -t mooncake:ppu-kvcs .
+```
+
+The Dockerfile pins the base image by digest. To use another compatible base, pass `--build-arg PPU_BASE_IMAGE=<image@digest>`; if its CUDA-compatible toolkit is installed elsewhere, also pass `--build-arg PPU_CUDA_ROOT=<path>`. `KVCS_VERSION` selects the SDK package installed in both build and runtime stages (default: `0.6.0`).
+
+The build checks that Mooncake uses the base image's RDMA libraries and the selected KVCS SDK. It does not exercise any device. Before using the image, verify a transfer over eRDMA on the target PPU hosts and a KVCS cold read with no DRAM replica. If the application supplies PPU device buffers, test that path separately on the target hardware.
+
 ## Advanced Compile Options
 The following options can be passed to `cmake ..`.
 
