@@ -8563,7 +8563,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         Replica::Descriptor replica;
         bool is_local_disk;  // true=LOCAL_DISK (offload RPC), false=DISK/DFS
                              // (BatchGet)
-        std::optional<BufferHandle> temp;
+        std::optional<BufferHandle> temp{};
     };
 
     // A duplicate of a disk/offload key: not transferred itself, receives the
@@ -8685,71 +8685,73 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
 
-    const auto dedup = PlanDuplicateKeys(valid_operations);
-    // BatchGet submits MEMORY transfers before starting the DFS read.
-    const bool parallel = has_memory && client_->ParallelKvcsGet();
-    std::vector<DiskKeyInfo *> with_memory, disk_only;
-    for (auto &[key, op] : valid_local_disk_ops) {
-        if (op.is_local_disk) continue;
-        auto &batch =
-            parallel && op.replica.is_dfs_replica() ? with_memory : disk_only;
-        batch.push_back(&op);
-    }
+    struct ReadBatch {
+        explicit ReadBatch(size_t count) {
+            keys.reserve(count);
+            queries.reserve(count);
+            slices.reserve(count);
+            indices.reserve(count);
+        }
 
-    auto read_batch = [&](std::span<const size_t> direct,
-                          const std::vector<DiskKeyInfo *> &staged) {
-        const size_t count = direct.size() + staged.size();
-        if (!count) return;
-        std::vector<std::string> batch_keys;
-        std::vector<QueryResult> batch_query_results;
-        std::unordered_map<std::string, std::vector<Slice>> batch_slices;
+        std::vector<std::string> keys;
+        std::vector<QueryResult> queries;
+        std::unordered_map<std::string, std::vector<Slice>> slices;
         std::vector<size_t> indices;
-        batch_keys.reserve(count);
-        batch_query_results.reserve(count);
-        batch_slices.reserve(count);
-        indices.reserve(count);
-        for (size_t i : direct) {
-            const auto &op = valid_operations[i];
-            batch_keys.push_back(op.key);
-            batch_query_results.push_back(op.query_result);
-            batch_slices[op.key] = op.slices;
-            indices.push_back(op.original_index);
+
+        void add(const std::string &key, const QueryResult &query,
+                 std::vector<Slice> dst, size_t index) {
+            keys.push_back(key);
+            queries.push_back(query);
+            slices.emplace(key, std::move(dst));
+            indices.push_back(index);
         }
-        for (auto *op : staged) {
-            // A promotion can change the tier between two lookups of one key.
-            if (!direct.empty() && batch_slices.contains(op->key)) {
-                disk_only.push_back(op);
-                continue;
-            }
-            op->temp = client_buffer_allocator_->allocate(op->total_size);
-            if (!op->temp) {
-                LOG(ERROR) << "Failed to allocate temp buffer for key: "
-                           << op->key << ", size: " << op->total_size;
-                results[op->original_index] =
-                    tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-                continue;
-            }
-            allocateSlices(batch_slices[op->key], op->replica, op->temp->ptr());
-            batch_keys.push_back(op->key);
-            batch_query_results.push_back(
-                FilterQueryResult(op->query_result, op->replica));
-            indices.push_back(op->original_index);
-        }
-        if (batch_keys.empty()) return;
-        const auto batch_results = client_->BatchGet(
-            batch_keys, batch_query_results, batch_slices, group_by_target);
-        for (size_t i = 0; i < batch_results.size(); ++i) {
-            if (!batch_results[i]) {
-                const auto error = batch_results[i].error();
-                LOG(ERROR) << "BatchGet failed for key '" << batch_keys[i]
-                           << "': " << toString(error);
-                results[indices[i]] = tl::unexpected(error);
+    };
+    auto read = [&](ReadBatch &batch) {
+        if (batch.keys.empty()) return;
+        const auto status = client_->BatchGet(batch.keys, batch.queries,
+                                              batch.slices, group_by_target);
+        for (size_t i = 0; i < status.size(); ++i) {
+            if (!status[i]) {
+                LOG(ERROR) << "BatchGet failed for key '" << batch.keys[i]
+                           << "': " << toString(status[i].error());
+                results[batch.indices[i]] = tl::unexpected(status[i].error());
             }
         }
     };
+    auto stage = [&](ReadBatch &batch, DiskKeyInfo &op) {
+        op.temp = client_buffer_allocator_->allocate(op.total_size);
+        if (!op.temp) {
+            LOG(ERROR) << "Failed to allocate temp buffer for key: " << op.key
+                       << ", size: " << op.total_size;
+            results[op.original_index] =
+                tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            return;
+        }
+        std::vector<Slice> dst;
+        allocateSlices(dst, op.replica, op.temp->ptr());
+        batch.add(op.key, FilterQueryResult(op.query_result, op.replica),
+                  std::move(dst), op.original_index);
+    };
 
+    const bool parallel = has_memory && client_->ParallelKvcsGet();
     if (!valid_operations.empty()) {
-        read_batch(dedup.primaries, with_memory);
+        const auto dedup = PlanDuplicateKeys(valid_operations);
+        ReadBatch batch(dedup.primaries.size() +
+                        (parallel ? valid_local_disk_ops.size() : 0));
+        for (size_t i : dedup.primaries) {
+            const auto &op = valid_operations[i];
+            batch.add(op.key, op.query_result, op.slices, op.original_index);
+        }
+        if (parallel) {
+            for (auto &[key, op] : valid_local_disk_ops) {
+                // Promotion can place the same key on both tiers. Keep its
+                // two destinations in separate calls to the key-indexed API.
+                if (op.replica.is_dfs_replica() && !batch.slices.contains(key))
+                    stage(batch, op);
+            }
+        }
+        read(batch);
+
         std::vector<DuplicateFanOutJob> dup_jobs;
         for (const auto &[dup_idx, primary_idx] : dedup.duplicates) {
             const auto &dup_op = valid_operations[dup_idx];
@@ -8897,7 +8899,12 @@ RealClient::batch_get_into_multi_buffers_internal(
                 return true;
             };
 
-            read_batch({}, disk_only);
+            ReadBatch remaining(parallel ? 0 : valid_local_disk_ops.size());
+            for (auto &[key, op] : valid_local_disk_ops) {
+                if (!op.is_local_disk && !op.temp && results[op.original_index])
+                    stage(remaining, op);
+            }
+            read(remaining);
             for (const auto &[key, op] : valid_local_disk_ops) {
                 if (op.temp && results[op.original_index])
                     scatter_to_buffers(key, static_cast<char *>(op.temp->ptr()),
