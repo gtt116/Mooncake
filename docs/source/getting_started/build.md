@@ -420,6 +420,27 @@ The Dockerfile pins the base image by digest. To use another compatible base, pa
 
 The build checks that Mooncake uses the base image's RDMA libraries and the selected KVCS SDK. It does not exercise any device. Before using the image, verify a transfer over eRDMA on the target PPU hosts and a KVCS cold read with no DRAM replica. If the application supplies PPU device buffers, test that path separately on the target hardware.
 
+### KVCS CUDA 13 wheels
+
+In `gtt116/Mooncake`, pushes to `kvcs/*` run **KVCS Mooncake wheels**.
+The `kvcs-wheels-0.6.0` artifact contains `SHA256SUMS` and four wheels for
+CPython 3.12 and 3.14 on Linux x86-64 and ARM64. Install the system
+`libkvcs` 0.6.0 package alongside the wheel. Matching same-repository PRs
+build and verify the wheels without publishing.
+
+To publish a tested build, open **KVCS Mooncake wheels** in Actions and select
+**Run workflow**. Enter the successful push run's numeric ID from its URL
+(`/actions/runs/<id>`) before the artifact expires. For a run with ID
+`123456789`, the equivalent CLI command is
+
+```bash
+gh workflow run kvcs-wheels.yml -R gtt116/Mooncake --ref main -f run-id=123456789
+```
+
+This manual step verifies the checksums and attaches the original files to a
+GitHub prerelease tagged `<version>-<sha12>-kvcs0.6.0-cu13`. It leaves the
+latest release, PyPI and Docker image publication unchanged.
+
 ## Advanced Compile Options
 The following options can be passed to `cmake ..`.
 

@@ -20,6 +20,8 @@ ARG PYPA_INDEX_URL=https://bootstrap.pypa.io
 ARG CMAKE_BUILD_TYPE=Release
 ARG TORCH_VERSION=2.14.1
 ARG TORCH_CUDA_ARCH_LIST="8.0;9.0;10.3"
+# Standalone wheels use the target environment's Torch and system libkvcs.
+ARG KVCS_WHEEL=0
 # CI can opt in to removing /workspace/build from the builder layer.
 ARG CLEAN_BUILD_ARTIFACTS=0
 # Bound both CMake/Ninja and the PyTorch JIT build on small CI runners.
@@ -46,7 +48,7 @@ RUN apt-get update && \
         python${PYTHON_VERSION}-dev \
         python${PYTHON_VERSION}-venv && \
     curl -sS ${PYPA_INDEX_URL}/get-pip.py | python${PYTHON_VERSION} && \
-    python${PYTHON_VERSION} -m pip install --no-cache-dir "torch==${TORCH_VERSION}" && \
+    if [ "$KVCS_WHEEL" != 1 ]; then python${PYTHON_VERSION} -m pip install --no-cache-dir "torch==${TORCH_VERSION}"; fi && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
     update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
     apt-get purge -y --auto-remove software-properties-common && \
@@ -87,13 +89,20 @@ RUN mkdir -p build && \
     cd mooncake-transfer-engine/nvlink-allocator && \
     bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
     cd /workspace && \
-    OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
+    CU13_BUILD="$KVCS_WHEEL" OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
     python${PYTHON_VERSION} -m pip install --no-cache-dir mooncake-wheel/dist/*.whl && \
     ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 && \
-    python${PYTHON_VERSION} -m mooncake.pg --prebuild && \
+    if [ "$KVCS_WHEEL" = 1 ]; then \
+        bash scripts/ci/kvcs/check_wheel.sh; \
+    else \
+        python${PYTHON_VERSION} -m mooncake.pg --prebuild; \
+    fi && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then \
         rm -rf build; \
     fi
+
+FROM scratch AS kvcs-wheel
+COPY --from=builder /workspace/mooncake-wheel/dist/*.whl /
 
 ###############################################################################
 # Stage 2: install the freshly built wheel into a runtime image
