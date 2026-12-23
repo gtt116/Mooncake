@@ -1,0 +1,145 @@
+name: KVCS Mooncake wheels
+run-name: ${{ inputs.run-id && format('Publish KVCS wheels from run {0}', inputs.run-id) || format('Build KVCS wheels for {0}', github.head_ref || github.ref_name) }}
+
+on:
+  push:
+    branches: ['kvcs/*']
+  pull_request:
+    branches: ['kvcs/*']
+    paths:
+      - .github/workflows/kvcs-wheels.yml
+      - docker/mooncake.Dockerfile
+      - docker/install-kvcs.sh
+      - dependencies.sh
+      - scripts/build_wheel.sh
+      - scripts/ci/kvcs/check_wheel.sh
+      - mooncake-wheel/**
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Successful kvcs/* push run ID to publish as a prerelease
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  KVCS_VERSION: '0.6.0'
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'gtt116/Mooncake' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [X64, ARM64]
+        python: ['3.12', '3.14']
+    runs-on: [self-hosted, Linux, "${{ matrix.runner }}"]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build and check the CUDA 13 wheel
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          file=docker/mooncake.Dockerfile
+          cuda=$(sed -n 's/^ARG CUDA_VERSION=//p' "$file")
+          ubuntu=$(sed -n 's/^ARG UBUNTU_VERSION=//p' "$file")
+          base="$cuda-devel-ubuntu$ubuntu"
+          docker image inspect "nvidia/cuda:$base" >/dev/null 2>&1 || docker pull "nvidia/cuda:$base"
+          docker tag "nvidia/cuda:$base" "local/mooncake-cuda:$base"
+          out="$RUNNER_TEMP/kvcs-wheel"
+          docker buildx build --builder default -f "$file" \
+            --build-arg CUDA_IMAGE=local/mooncake-cuda --build-arg KVCS_WHEEL=1 \
+            --build-arg WITH_KVCS=1 --build-arg KVCS_VERSION="$KVCS_VERSION" \
+            --build-arg PYTHON_VERSION="$PYTHON_VERSION" \
+            --build-arg BUILD_JOBS=16 --build-arg CLEAN_BUILD_ARTIFACTS=1 \
+            --target kvcs-wheel --output "type=local,dest=$out" .
+          abi=cp${PYTHON_VERSION/./}
+          wheels=("$out"/*.whl)
+          [[ ${#wheels[@]} == 1 && -s ${wheels[0]} &&
+             ${wheels[0]##*/} == mooncake_transfer_engine_cuda13-*-"$abi"-"$abi"-manylinux_2_35_"$(uname -m)".whl ]]
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: native-${{ matrix.runner }}-${{ matrix.python }}
+          path: ${{ runner.temp }}/kvcs-wheel/*.whl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  bundle:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: wheels
+      - name: Check all four wheels and write checksums
+        working-directory: wheels
+        shell: bash
+        run: |
+          wheels=(*.whl)
+          test "${#wheels[@]}" = 4
+          IFS=- read -r _ version _ <<< "${wheels[0]}"
+          for abi in cp312 cp314; do
+            for arch in x86_64 aarch64; do
+              test -s "mooncake_transfer_engine_cuda13-$version-$abi-$abi-manylinux_2_35_$arch.whl"
+            done
+          done
+          sha256sum -- *.whl > SHA256SUMS
+          echo "To publish these wheels, dispatch KVCS Mooncake wheels with run-id $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kvcs-wheels-${{ env.KVCS_VERSION }}
+          path: wheels/
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    if: github.repository == 'gtt116/Mooncake' && github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish the selected push build without rebuilding
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run-id }}
+        run: |
+          [[ $RUN_ID =~ ^[1-9][0-9]*$ ]] || { echo "::error::Expected a numeric run ID"; exit 1; }
+          sha=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -er '
+            select(.head_repository.full_name == env.GH_REPO and
+                   .path == ".github/workflows/kvcs-wheels.yml" and
+                   .event == "push" and .conclusion == "success" and
+                   (.head_branch | test("^kvcs/[^/]+$"))) | .head_sha') || {
+            echo "::error::Select a successful KVCS Mooncake wheels push run from kvcs/*"
+            exit 1
+          }
+          gh run download "$RUN_ID" -n "kvcs-wheels-$KVCS_VERSION" -D wheels
+          cd wheels
+          wheels=(*.whl)
+          test "${#wheels[@]}" = 4
+          sha256sum -- *.whl | cmp - SHA256SUMS
+          IFS=- read -r _ version _ <<< "${wheels[0]}"
+          [[ $version =~ ^[0-9]+([.][0-9]+){2}([.]post[0-9]+)?$ ]]
+          tag="$version-${sha:0:12}-kvcs$KVCS_VERSION-cu13"
+          gh release create "$tag" --target "$sha" --prerelease --latest=false \
+            --title "Mooncake $version with KVCS $KVCS_VERSION · CUDA 13" \
+            --notes "Install system libkvcs $KVCS_VERSION. Built from $sha by $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$RUN_ID." \
+            SHA256SUMS "${wheels[@]}"

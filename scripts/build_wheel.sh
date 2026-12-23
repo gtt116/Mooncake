@@ -571,7 +571,12 @@ fi
 # excluded too: the XPU EP runs on PyTorch's own sycl::queue, so it must share
 # the one SYCL runtime that PyTorch XPU installs (intel-sycl-rt,
 # intel-cmplr-lib-rt) rather than carry a second copy.
+kvcs_excludes=()
+if [ "${KVCS_WHEEL:-0}" = 1 ]; then
+    kvcs_excludes=(--exclude 'libkvcs.so.*')
+fi
 ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
+    "${kvcs_excludes[@]}" \
     --exclude libsycl.so* \
     --exclude libze_loader.so* \
     --exclude libsvml.so* \
