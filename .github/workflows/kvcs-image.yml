@@ -50,7 +50,7 @@ jobs:
           fi
           branch=${MOONCAKE_BRANCH#kvcs/}
           branch=${branch//[^a-zA-Z0-9_.-]/-}
-          tag="${branch:0:64}-${sha:0:12}-kvcs$KVCS_VERSION"
+          tag="${branch:0:64}-kvcs$KVCS_VERSION-build$GITHUB_RUN_NUMBER"
           if [[ ! $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
             echo "::error::Cannot form a Docker tag from this branch and SDK version"
             exit 1

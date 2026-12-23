@@ -36,8 +36,9 @@ class KVCSImageTest(unittest.TestCase):
         self.feature_sha = git("rev-parse", "HEAD")
         git("tag", "tag-only")
 
-    def resolve(self, branch, sdk, *, valid=True):
+    def resolve(self, branch, sdk, *, run_number=42, attempt=1, valid=True):
         output = self.root / "output"
+        output.unlink(missing_ok=True)
         step = self.workflow["jobs"]["resolve"]["steps"][0]
         result = subprocess.run(
             ["bash", "-eo", "pipefail", "-c", step["run"]],
@@ -47,6 +48,8 @@ class KVCSImageTest(unittest.TestCase):
                 "GITHUB_SERVER_URL": self.root.as_uri(),
                 "GITHUB_REPOSITORY": "Mooncake",
                 "GITHUB_OUTPUT": str(output),
+                "GITHUB_RUN_NUMBER": str(run_number),
+                "GITHUB_RUN_ATTEMPT": str(attempt),
                 "MOONCAKE_BRANCH": branch,
                 "KVCS_VERSION": sdk,
             },
@@ -65,15 +68,22 @@ class KVCSImageTest(unittest.TestCase):
             inputs["mooncake-branch"]["default"], inputs["kvcs-sdk-version"]["default"]
         )
         self.assertEqual(default["sha"], self.release_sha)
-        self.assertEqual(default["tag"], f"v0.3.14-{self.release_sha[:12]}-kvcs0.6.0")
+        self.assertEqual(default["tag"], "v0.3.14-kvcs0.6.0-build42")
         custom = self.resolve("gtt/test", "1.0.4")
         self.assertEqual(custom["sha"], self.feature_sha)
-        self.assertEqual(custom["tag"], f"gtt-test-{self.feature_sha[:12]}-kvcs1.0.4")
+        self.assertEqual(custom["tag"], "gtt-test-kvcs1.0.4-build42")
         self.assertEqual(
             self.workflow["env"]["KVCS_VERSION"], "${{ inputs.kvcs-sdk-version }}"
         )
         checkout = self.workflow["jobs"]["build"]["steps"][0]
         self.assertEqual(checkout["with"]["ref"], "${{ needs.resolve.outputs.sha }}")
+
+    def test_tag_changes_only_on_a_new_run_for_the_same_inputs(self):
+        first = self.resolve("gtt/test", "1.0.4")
+        retry = self.resolve("gtt/test", "1.0.4", attempt=2)
+        following = self.resolve("gtt/test", "1.0.4", run_number=43)
+        self.assertEqual(retry["tag"], first["tag"])
+        self.assertEqual(following["tag"], "gtt-test-kvcs1.0.4-build43")
 
     def test_reject_missing_branch_tag_glob_and_invalid_sdk(self):
         for branch in ("missing", "tag-only", "kvcs/*"):
