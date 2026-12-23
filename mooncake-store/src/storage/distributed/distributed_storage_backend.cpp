@@ -849,6 +849,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
                     std::memcpy(slice.ptr, buffer.data() + offset, length);
                     offset += length;
                 }
+                const auto& notify = requests[request_index].on_ready;
+                if (notify) notify();
             }
             results[request_index] = {};
         }

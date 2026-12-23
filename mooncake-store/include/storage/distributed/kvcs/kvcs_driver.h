@@ -15,6 +15,7 @@
 namespace mooncake {
 
 inline constexpr uint32_t kKvcsDefaultMaxKeySize = 256;
+inline constexpr int kKvcsDefaultMaxKeysPerBatch = 8;
 inline constexpr uint32_t kKvcsMaxKeySize = 1024;
 
 inline bool IsKvcsKeyStringSafe(std::string_view key,

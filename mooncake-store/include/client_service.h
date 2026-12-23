@@ -1194,7 +1194,7 @@ class Client {
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     friend class KvcsWorker;
     friend class RealClient;
-    bool PipelineKvcsH2D() const;
+    bool PipelineKvcsH2D(size_t keys) const;
     std::vector<tl::expected<void, ErrorCode>> BatchGetImpl(
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,

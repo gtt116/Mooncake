@@ -61,6 +61,9 @@ KvcsWorker::KvcsWorker(Client& owner)
           KvcsEnvironmentVariables::MOONCAKE_KVCS_PARALLEL_GET, true)),
       pipeline_h2d_(Environ::ReadOr(
           KvcsEnvironmentVariables::MOONCAKE_KVCS_PIPELINE_H2D, true)),
+      max_keys_per_batch_(Environ::ReadOr(
+          KvcsEnvironmentVariables::MOONCAKE_KVCS_MAX_KEYS_PER_BATCH,
+          kKvcsDefaultMaxKeysPerBatch)),
       get_timeout_(Environ::ReadOr(
           KvcsEnvironmentVariables::MOONCAKE_KVCS_GET_TIMEOUT_MS, uint32_t{0})),
       thread_() {

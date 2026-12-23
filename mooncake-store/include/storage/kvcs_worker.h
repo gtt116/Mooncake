@@ -17,7 +17,9 @@ class KvcsWorker final {
     bool Allowed() const;
     bool Sync() const { return sync_; }
     bool ParallelGet() const { return parallel_get_; }
-    bool PipelineH2D() const { return pipeline_h2d_; }
+    bool PipelineH2D(size_t keys) const {
+        return pipeline_h2d_ && keys > max_keys_per_batch_;
+    }
     int64_t GetDeadlineNs(std::chrono::steady_clock::time_point start) const;
     void Record(ErrorCode status);
     void RememberSession(const std::string& key, const KvcsFence& fence);
@@ -35,6 +37,7 @@ class KvcsWorker final {
     bool sync_;
     bool parallel_get_;
     bool pipeline_h2d_;
+    size_t max_keys_per_batch_;
     std::chrono::milliseconds get_timeout_;
     std::mutex mutex_;
     KvcsExchange pending_;

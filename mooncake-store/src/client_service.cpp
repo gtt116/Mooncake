@@ -2059,7 +2059,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
     std::future<void> kvcs_done;
     if (!dfs_reads.empty()) {
         if (scatter && dfs_reads.size() == object_keys.size() &&
-            PipelineKvcsH2D()) {
+            PipelineKvcsH2D(dfs_reads.size())) {
             pipeline.emplace(dfs_reads.size()).Run(read_dfs, scatter);
         } else if (kvcs_worker_ && !pending_transfers.empty()) {
             try {
@@ -4616,9 +4616,9 @@ bool Client::ParallelKvcsGet() const {
     return kvcs_worker_ && kvcs_worker_->ParallelGet();
 }
 
-bool Client::PipelineKvcsH2D() const {
+bool Client::PipelineKvcsH2D(size_t keys) const {
     return kvcs_worker_ && !object_checksum_enabled_ &&
-           kvcs_worker_->PipelineH2D();
+           kvcs_worker_->PipelineH2D(keys);
 }
 
 void Client::StopKvcsWorker() { kvcs_worker_.reset(); }

@@ -8909,8 +8909,8 @@ RealClient::batch_get_into_multi_buffers_internal(
             // Completion order may differ from the original scatter order.
             // Keep that order for aliased destinations and duplicate keys.
             auto can_pipeline = [&] {
-                if (remaining.keys.size() < 2 || !valid_operations.empty() ||
-                    !duplicate_disk_ops.empty() || !client_->PipelineKvcsH2D())
+                if (!valid_operations.empty() || !duplicate_disk_ops.empty() ||
+                    !client_->PipelineKvcsH2D(remaining.keys.size()))
                     return false;
                 auto runtime =
                     device::GetAcceleratorRegistry().RuntimeAccelerators();

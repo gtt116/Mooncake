@@ -323,12 +323,15 @@ class DfsSyncClientTest : public ::testing::Test {
         return slices;
     }
 
-    void SetEnv(const std::string& key, const std::string& value) {
+    void SetEnv(const std::string& key, std::optional<std::string> value) {
         const char* old_value = ::getenv(key.c_str());
         saved_env_.push_back({key, old_value
                                        ? std::optional<std::string>(old_value)
                                        : std::nullopt});
-        ::setenv(key.c_str(), value.c_str(), 1);
+        if (value)
+            ::setenv(key.c_str(), value->c_str(), 1);
+        else
+            ::unsetenv(key.c_str());
     }
 
     void RestoreEnv() {
@@ -391,12 +394,15 @@ class KvcsMultiBufferGetTest
 
 TEST_F(KvcsTieringClientTest, PipelinesDisjointDeviceReadsByDefault) {
     struct Device final : device::AcceleratorDevice {
+        const device::AcceleratorVendor vendor =
+            device::GetAcceleratorRegistry().GetDevice(
+                device::AcceleratorVendor::kNvidia)
+                ? device::AcceleratorVendor::kMusa
+                : device::AcceleratorVendor::kNvidia;
         char dst[2][4]{};
         mutable int copies = 0;
         bool fail_first = false;
-        device::AcceleratorVendor Vendor() const override {
-            return device::AcceleratorVendor::kNvidia;
-        }
+        device::AcceleratorVendor Vendor() const override { return vendor; }
         bool Available(bool) const override { return true; }
         device::PointerInfo QueryPointer(const void* ptr) const override {
             if (ptr == dst[0] || ptr == dst[1])
@@ -418,9 +424,12 @@ TEST_F(KvcsTieringClientTest, PipelinesDisjointDeviceReadsByDefault) {
     };
     // The registry keeps a pointer to the device for the life of the process.
     static Device gpu;
+    const auto* existing =
+        device::GetAcceleratorRegistry().GetDevice(gpu.Vendor());
+    ASSERT_TRUE(!existing || existing == &gpu);
     static device::AcceleratorDeviceRegistrar registration(gpu);
-    SetEnv("MOONCAKE_KVCS_PIPELINE_H2D", "false");
-    unsetenv("MOONCAKE_KVCS_PIPELINE_H2D");
+    SetEnv("MOONCAKE_KVCS_PIPELINE_H2D", std::nullopt);
+    SetEnv("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "1");
     writer_->SetDfsStorageBackend(backend_);
     std::vector<std::string> values{"abcd", "1234"};
     auto src = MakeSlices(values);
@@ -450,10 +459,35 @@ TEST_F(KvcsTieringClientTest, PipelinesDisjointDeviceReadsByDefault) {
     EXPECT_EQ(read(gpu.dst[0]), (std::vector<int>{4, 4}));
     EXPECT_EQ(disk_->notifications.load(), 0);
 
+    SetEnv("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "2");
+    writer_->SetDfsStorageBackend(backend_);
+    EXPECT_EQ(read(gpu.dst[1]), (std::vector<int>{4, 4}));
+    EXPECT_EQ(disk_->notifications.load(), 0);
+
+    SetEnv("MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "1");
     SetEnv("MOONCAKE_KVCS_PIPELINE_H2D", "false");
     writer_->SetDfsStorageBackend(backend_);
     EXPECT_EQ(read(gpu.dst[1]), (std::vector<int>{4, 4}));
     EXPECT_EQ(disk_->notifications.load(), 0);
+}
+
+TEST_F(KvcsTieringClientTest, NotifiesAfterScatteringStagedRead) {
+    std::vector<std::string> values{"abcd"};
+    auto src = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("key", src[0], DfsOnlyConfig()));
+    auto query = QueryDfsOnly("key");
+    ASSERT_TRUE(query);
+    char left[2]{}, right[2]{};
+    DfsReadRequest request{"key",
+                           query->replicas[0].get_dfs_descriptor(),
+                           {{left, 2}, {right, 2}}};
+    int copies = 0;
+    request.on_ready = [&] {
+        EXPECT_EQ(std::string(left, 2) + std::string(right, 2), "abcd");
+        ++copies;
+    };
+    ASSERT_TRUE(backend_->BatchRead({request})[0]);
+    EXPECT_EQ(copies, 1);
 }
 
 TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
