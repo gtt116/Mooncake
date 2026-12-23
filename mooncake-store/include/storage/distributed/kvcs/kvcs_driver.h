@@ -44,7 +44,8 @@ struct KvcsIoRequest {
     ObjectKey logical_key;
     std::vector<Slice> slices;
     uint64_t size = 0;
-    // GET only. Notify once after a successful full read, on the SDK worker.
+    // GET only. Notify once per full read. Callbacks can run concurrently
+    // on batch workers or inline on the thread calling BatchGet.
     std::function<void()> on_ready{};
 };
 

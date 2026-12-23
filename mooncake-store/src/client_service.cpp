@@ -1,6 +1,4 @@
 #include "client_service.h"
-#include "environ.h"
-#include "environment_variables.h"
 #include "storage/distributed/kvcs/kvcs_read_pipeline.h"
 #include "storage/kvcs_worker.h"
 
@@ -2060,7 +2058,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
     // Keep staging buffers live until all readers and copies have joined.
     std::future<void> kvcs_done;
     if (!dfs_reads.empty()) {
-        if (scatter && dfs_reads.size() == object_keys.size()) {
+        if (scatter && dfs_reads.size() == object_keys.size() &&
+            PipelineKvcsH2D()) {
             pipeline.emplace(dfs_reads.size()).Run(read_dfs, scatter);
         } else if (kvcs_worker_ && !pending_transfers.empty()) {
             try {
@@ -4619,8 +4618,7 @@ bool Client::ParallelKvcsGet() const {
 
 bool Client::PipelineKvcsH2D() const {
     return kvcs_worker_ && !object_checksum_enabled_ &&
-           Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_PIPELINE_H2D,
-                           false);
+           kvcs_worker_->PipelineH2D();
 }
 
 void Client::StopKvcsWorker() { kvcs_worker_.reset(); }

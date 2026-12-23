@@ -23,6 +23,7 @@
 
 #include "client_service.h"
 #include "real_client.h"
+#include "device/accelerator_registry.h"
 #include "../src/config/client_object_checksum_config.h"
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
@@ -114,7 +115,12 @@ class TestDiskDriver final : public KvcsDriver {
             }
             for (auto& s : requests[i].slices)
                 file.read(static_cast<char*>(s.ptr), s.size);
-            if (!file) out[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
+            if (!file) {
+                out[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
+            } else if (requests[i].on_ready) {
+                ++notifications;
+                requests[i].on_ready();
+            }
         }
         return out;
     }
@@ -125,6 +131,7 @@ class TestDiskDriver final : public KvcsDriver {
         return KvcsIoResults(keys.size());
     }
     std::atomic<int> reads = 0;
+    std::atomic<int> notifications = 0;
     std::atomic<int64_t> last_deadline_ns = 0;
     std::atomic<int> get_delay_ms = 0;
     std::atomic<ErrorCode> get_error = ErrorCode::OK;
@@ -351,6 +358,15 @@ class DfsSyncClientTest : public ::testing::Test {
 class KvcsTieringClientTest : public DfsSyncClientTest {
    protected:
     bool UseKvcs() const override { return true; }
+    void InitStore(RealClient& store) {
+        store.client_ = writer_;
+        auto allocator = ClientBufferAllocator::create(1 << 20);
+        ASSERT_TRUE(allocator);
+        ASSERT_TRUE(writer_->RegisterLocalMemory(
+            allocator->getBase(), allocator->size(), kWildcardLocation, false));
+        store.client_buffer_allocator_ = allocator;
+    }
+
     template <class Predicate>
     bool Eventually(Predicate pred) {
         for (int i = 0; i < 300; ++i) {
@@ -371,16 +387,74 @@ class KvcsMultiBufferGetTest
         if (!*GetParam()) unsetenv("MOONCAKE_KVCS_PARALLEL_GET");
         KvcsTieringClientTest::SetUp();
     }
-
-    void InitStore(RealClient& store) {
-        store.client_ = writer_;
-        auto allocator = ClientBufferAllocator::create(1 << 20);
-        ASSERT_TRUE(allocator);
-        ASSERT_TRUE(writer_->RegisterLocalMemory(
-            allocator->getBase(), allocator->size(), kWildcardLocation, false));
-        store.client_buffer_allocator_ = allocator;
-    }
 };
+
+TEST_F(KvcsTieringClientTest, PipelinesDisjointDeviceReadsByDefault) {
+    struct Device final : device::AcceleratorDevice {
+        char dst[2][4]{};
+        mutable int copies = 0;
+        bool fail_first = false;
+        device::AcceleratorVendor Vendor() const override {
+            return device::AcceleratorVendor::kNvidia;
+        }
+        bool Available(bool) const override { return true; }
+        device::PointerInfo QueryPointer(const void* ptr) const override {
+            if (ptr == dst[0] || ptr == dst[1])
+                return {device::MemoryKind::kDevice, 0};
+            return {};
+        }
+        int32_t CurrentDeviceId() const override { return 0; }
+        void SetContext(int32_t) const override {}
+        bool Copy(void* to, const void* from, size_t size,
+                  device::CopyDirection) const override {
+            ++copies;
+            if (fail_first && to == dst[0]) return false;
+            std::memcpy(to, from, size);
+            return true;
+        }
+        PinnedHostBuffer AllocatePinnedHost(size_t) const override {
+            return {};
+        }
+    };
+    // The registry keeps a pointer to the device for the life of the process.
+    static Device gpu;
+    static device::AcceleratorDeviceRegistrar registration(gpu);
+    SetEnv("MOONCAKE_KVCS_PIPELINE_H2D", "false");
+    unsetenv("MOONCAKE_KVCS_PIPELINE_H2D");
+    writer_->SetDfsStorageBackend(backend_);
+    std::vector<std::string> values{"abcd", "1234"};
+    auto src = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("a", src[0], DfsOnlyConfig()));
+    ASSERT_TRUE(writer_->Put("b", src[1], DfsOnlyConfig()));
+    RealClient store;
+    ASSERT_NO_FATAL_FAILURE(InitStore(store));
+    auto read = [&](void* second) {
+        gpu.copies = 0;
+        disk_->notifications = 0;
+        return store.batch_get_into_multi_buffers(
+            {"a", "b"}, {{gpu.dst[0]}, {second}}, {{4}, {4}}, false);
+    };
+    const int expected =
+        ClientObjectChecksumConfig::IsEnabledAtFirstUse() ? 0 : 2;
+    EXPECT_EQ(read(gpu.dst[1]), (std::vector<int>{4, 4}));
+    EXPECT_EQ(disk_->notifications.load(), expected);
+    EXPECT_EQ(gpu.copies, 2);
+    EXPECT_EQ(std::string(gpu.dst[0], 4), "abcd");
+    EXPECT_EQ(std::string(gpu.dst[1], 4), "1234");
+
+    gpu.fail_first = true;
+    EXPECT_EQ(read(gpu.dst[1]),
+              (std::vector<int>{toInt(ErrorCode::TRANSFER_FAIL), 4}));
+    EXPECT_EQ(gpu.copies, 2);
+    gpu.fail_first = false;
+    EXPECT_EQ(read(gpu.dst[0]), (std::vector<int>{4, 4}));
+    EXPECT_EQ(disk_->notifications.load(), 0);
+
+    SetEnv("MOONCAKE_KVCS_PIPELINE_H2D", "false");
+    writer_->SetDfsStorageBackend(backend_);
+    EXPECT_EQ(read(gpu.dst[1]), (std::vector<int>{4, 4}));
+    EXPECT_EQ(disk_->notifications.load(), 0);
+}
 
 TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
     std::vector<std::string> values{"abcd", "1234"};

@@ -59,6 +59,8 @@ KvcsWorker::KvcsWorker(Client& owner)
                             false)),
       parallel_get_(Environ::ReadOr(
           KvcsEnvironmentVariables::MOONCAKE_KVCS_PARALLEL_GET, true)),
+      pipeline_h2d_(Environ::ReadOr(
+          KvcsEnvironmentVariables::MOONCAKE_KVCS_PIPELINE_H2D, true)),
       get_timeout_(Environ::ReadOr(
           KvcsEnvironmentVariables::MOONCAKE_KVCS_GET_TIMEOUT_MS, uint32_t{0})),
       thread_() {

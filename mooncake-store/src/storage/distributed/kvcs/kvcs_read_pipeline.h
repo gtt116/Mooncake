@@ -8,7 +8,7 @@
 
 namespace mooncake {
 
-// SDK workers publish staging buffers in completion order. Only the calling
+// Readers publish staging buffers in completion order. Only the calling
 // thread touches the user's CUDA context. Run joins the reader on every exit.
 class KvcsReadPipeline {
    public:
