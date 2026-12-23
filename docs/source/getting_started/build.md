@@ -500,10 +500,11 @@ sudo docker build -f docker/mooncake.Dockerfile \
   -t mooncake:kvcs .
 ```
 
-In `gtt116/Mooncake`, run **KVCS Mooncake image** from `main` to publish a
-Linux amd64 and arm64 image. The two inputs below show the defaults.
-Choose a source branch in this repository whose Dockerfile supports
-`WITH_KVCS` and a published SDK version in `x.y.z` format.
+In `gtt116/Mooncake`, run **KVCS Mooncake image** from `main` or
+`kvcs/v0.3.14` to publish a Linux amd64 and arm64 image. The `--ref` option
+selects the workflow. The `mooncake-branch` input selects the source branch,
+whose Dockerfile must support `WITH_KVCS`. Choose a published SDK version in
+`x.y.z` format. The example uses both input defaults.
 
 ```bash
 gh workflow run kvcs-image.yml -R gtt116/Mooncake --ref main \
@@ -515,7 +516,10 @@ The run summary lists the image, for example
 Manual tags use the branch name, SDK version and GitHub Actions run number.
 Re-running the same workflow run keeps the tag. The image label
 `org.opencontainers.image.revision` records the full source commit SHA.
-Push builds on `kvcs/*` keep their existing tags.
+
+Pushes to `kvcs/*` publish the pushed commit with SDK `0.6.0` and a tag such
+as `v0.3.14-e3bb1e292fa8`. Same-repository pull requests targeting `kvcs/*`
+that change image build files verify the merge commit without publishing.
 
 For SGLang HiCache deployments inside Docker, reserve HugeTLB pages on the host before starting the container and pass the allocator settings through the container environment:
 

@@ -1,8 +1,17 @@
 name: KVCS Mooncake image
-run-name: Build ${{ inputs.mooncake-branch }} with KVCS ${{ inputs.kvcs-sdk-version }}
+run-name: Build ${{ inputs.mooncake-branch || github.head_ref || github.ref_name }} with KVCS ${{ inputs.kvcs-sdk-version || '0.6.0' }}
 
-# The kvcs/* branches keep their own push and pull_request workflow at this path.
 on:
+  push:
+    branches: ['kvcs/*']
+  pull_request:
+    branches: ['kvcs/*']
+    paths:
+      - .github/workflows/kvcs-image.yml
+      - docker/mooncake.Dockerfile
+      - docker/build-mooncake.sh
+      - docker/install-kvcs.sh
+      - dependencies.sh
   workflow_dispatch:
     inputs:
       mooncake-branch:
@@ -21,10 +30,11 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/kvcs/mooncake
-  KVCS_VERSION: ${{ inputs.kvcs-sdk-version }}
+  KVCS_VERSION: ${{ inputs.kvcs-sdk-version || '0.6.0' }}
 
 jobs:
   resolve:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 5
     outputs:
@@ -37,6 +47,15 @@ jobs:
         env:
           MOONCAKE_BRANCH: ${{ inputs.mooncake-branch }}
         run: |
+          # Use the event commit even if the branch has moved. PRs get no publish tag.
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            if [[ $GITHUB_EVENT_NAME == push ]]; then
+              echo "tag=${GITHUB_REF_NAME#kvcs/}-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
           ref="refs/heads/$MOONCAKE_BRANCH"
           if ! git check-ref-format "$ref" || [[ ! $KVCS_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Expected a branch name and an SDK version in x.y.z format"
@@ -121,11 +140,13 @@ jobs:
           ldd "$store" | grep -E 'libkvcs[^ ]* => /'
           SMOKE
       - uses: docker/login-action@v3
+        if: needs.resolve.outputs.tag != ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push the verified image
+        if: needs.resolve.outputs.tag != ''
         run: docker push "$IMAGE:$BUILD_TAG"
       - name: Remove the local tag
         if: always()
@@ -133,6 +154,7 @@ jobs:
 
   publish:
     needs: [resolve, build]
+    if: needs.resolve.outputs.tag != ''
     permissions:
       packages: write
     runs-on: [self-hosted, Linux, X64]
