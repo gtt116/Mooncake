@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -43,6 +44,8 @@ struct KvcsIoRequest {
     ObjectKey logical_key;
     std::vector<Slice> slices;
     uint64_t size = 0;
+    // GET only. Notify once after a successful full read, on the SDK worker.
+    std::function<void()> on_ready{};
 };
 
 using KvcsIoResults = std::vector<tl::expected<void, ErrorCode>>;

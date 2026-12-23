@@ -812,6 +812,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             }
             object_requests.push_back(
                 {request.key, buffer, static_cast<size_t>(desc.object_size)});
+            if (request.slices.size() == 1)
+                object_requests.back().on_ready = request.on_ready;
             staging_request_positions.push_back(staging_position);
             request_indices.push_back(index);
         }

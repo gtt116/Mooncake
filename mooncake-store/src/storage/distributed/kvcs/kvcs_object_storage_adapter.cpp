@@ -216,8 +216,10 @@ KvcsObjectStorageAdapter::GetBatchWithDeadline(
                                                  : key.error());
             continue;
         }
-        gets.push_back(
-            {std::move(*key), {{request.buffer, request.size}}, request.size});
+        gets.push_back({std::move(*key),
+                        {{request.buffer, request.size}},
+                        request.size,
+                        request.on_ready});
         get_indices.push_back(i);
     }
     RunKvcsBatch<size_t>(

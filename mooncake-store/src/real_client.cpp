@@ -8564,6 +8564,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         bool is_local_disk;  // true=LOCAL_DISK (offload RPC), false=DISK/DFS
                              // (BatchGet)
         std::optional<BufferHandle> temp{};
+        bool scattered = false;
     };
 
     // A duplicate of a disk/offload key: not transferred itself, receives the
@@ -8706,10 +8707,11 @@ RealClient::batch_get_into_multi_buffers_internal(
             indices.push_back(index);
         }
     };
-    auto read = [&](ReadBatch &batch) {
+    auto read = [&](ReadBatch &batch,
+                    const std::function<void(size_t)> &scatter = {}) {
         if (batch.keys.empty()) return;
-        const auto status = client_->BatchGet(batch.keys, batch.queries,
-                                              batch.slices, group_by_target);
+        const auto status = client_->BatchGetImpl(
+            batch.keys, batch.queries, batch.slices, group_by_target, scatter);
         for (size_t i = 0; i < status.size(); ++i) {
             if (!status[i]) {
                 LOG(ERROR) << "BatchGet failed for key '" << batch.keys[i]
@@ -8870,7 +8872,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             FanOutDuplicates(dup_jobs, results);
         }
 
-        // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
+        // DISK/DFS: one batched BatchGet into temp buffers.
         {
             // Scatter temp buffer -> user multi_buffers (GPU or host).
             // Returns false and sets results[original_index] on error.
@@ -8904,9 +8906,46 @@ RealClient::batch_get_into_multi_buffers_internal(
                 if (!op.is_local_disk && !op.temp && results[op.original_index])
                     stage(remaining, op);
             }
-            read(remaining);
+            // Completion order may differ from the original scatter order.
+            // Keep that order for aliased destinations and duplicate keys.
+            auto can_pipeline = [&] {
+                if (remaining.keys.size() < 2 || !valid_operations.empty() ||
+                    !duplicate_disk_ops.empty() || !client_->PipelineKvcsH2D())
+                    return false;
+                auto runtime =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+                for (const auto &key : remaining.keys) {
+                    const auto &op = valid_local_disk_ops.at(key);
+                    if (!op.replica.is_dfs_replica()) return false;
+                    for (size_t j = 0; j < op.buffers.size(); ++j) {
+                        if (!op.sizes[j]) continue;
+                        auto begin = reinterpret_cast<uintptr_t>(op.buffers[j]);
+                        if (op.sizes[j] > UINTPTR_MAX - begin ||
+                            !runtime.FindDeviceForPointer(op.buffers[j]))
+                            return false;
+                        ranges.emplace_back(begin, begin + op.sizes[j]);
+                    }
+                }
+                std::sort(ranges.begin(), ranges.end());
+                for (size_t i = 1; i < ranges.size(); ++i) {
+                    if (ranges[i].first < ranges[i - 1].second) return false;
+                }
+                return true;
+            };
+            if (can_pipeline()) {
+                read(remaining, [&](size_t i) {
+                    const auto &key = remaining.keys[i];
+                    auto &op = valid_local_disk_ops.at(key);
+                    scatter_to_buffers(key, static_cast<char *>(op.temp->ptr()),
+                                       op);
+                    op.scattered = true;
+                });
+            } else {
+                read(remaining);
+            }
             for (const auto &[key, op] : valid_local_disk_ops) {
-                if (op.temp && results[op.original_index])
+                if (op.temp && !op.scattered && results[op.original_index])
                     scatter_to_buffers(key, static_cast<char *>(op.temp->ptr()),
                                        op);
             }

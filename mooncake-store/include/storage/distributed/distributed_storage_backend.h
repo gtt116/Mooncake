@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -38,6 +39,7 @@ struct DfsReadRequest {
     // value_offset. Otherwise slices must cover the whole object.
     uint64_t value_offset = 0;
     bool range_read = false;
+    std::function<void()> on_ready{};
 };
 
 /**

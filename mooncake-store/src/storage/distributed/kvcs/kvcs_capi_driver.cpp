@@ -435,6 +435,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                     continue;
                 }
                 results[result_index] = {};
+                if (request.on_ready) request.on_ready();
             }
         };
         read_window_.Run(requests, valid_indices, config_.max_keys_per_batch,

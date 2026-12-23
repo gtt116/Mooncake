@@ -1193,6 +1193,13 @@ class Client {
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     friend class KvcsWorker;
+    friend class RealClient;
+    bool PipelineKvcsH2D() const;
+    std::vector<tl::expected<void, ErrorCode>> BatchGetImpl(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::unordered_map<std::string, std::vector<Slice>>& slices,
+        bool group_by_target, const std::function<void(size_t)>& scatter);
     std::unique_ptr<KvcsWorker> kvcs_worker_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
