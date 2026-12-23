@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,6 +15,7 @@
 namespace mooncake {
 
 inline constexpr uint32_t kKvcsDefaultMaxKeySize = 256;
+inline constexpr int kKvcsDefaultMaxKeysPerBatch = 8;
 inline constexpr uint32_t kKvcsMaxKeySize = 1024;
 
 inline bool IsKvcsKeyStringSafe(std::string_view key,
@@ -43,6 +45,9 @@ struct KvcsIoRequest {
     ObjectKey logical_key;
     std::vector<Slice> slices;
     uint64_t size = 0;
+    // GET only. Notify once per full read. Callbacks can run concurrently
+    // on batch workers or inline on the thread calling BatchGet.
+    std::function<void()> on_ready{};
 };
 
 using KvcsIoResults = std::vector<tl::expected<void, ErrorCode>>;

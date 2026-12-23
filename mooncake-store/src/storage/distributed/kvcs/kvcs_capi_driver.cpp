@@ -32,7 +32,7 @@ struct Config {
     std::string socket = "/var/run/kvcs/efc-grpc.sock";
     uint64_t max_value_size = 4ULL * 1024 * 1024;
     uint32_t max_key_size = kKvcsDefaultMaxKeySize;
-    int max_keys_per_batch = 8;
+    int max_keys_per_batch = kKvcsDefaultMaxKeysPerBatch;
     int read_window = 8;
     int write_window = 8;
     int get_workers = 8;
@@ -435,6 +435,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                     continue;
                 }
                 results[result_index] = {};
+                if (request.on_ready) request.on_ready();
             }
         };
         read_window_.Run(requests, valid_indices, config_.max_keys_per_batch,

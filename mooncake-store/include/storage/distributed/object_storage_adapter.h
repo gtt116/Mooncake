@@ -2,6 +2,7 @@
 
 #include <sys/uio.h>
 
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ struct ObjectGetRequest {
     std::string logical_key;
     void* buffer = nullptr;
     size_t size = 0;
+    std::function<void()> on_ready{};
 };
 
 using ObjectStorageIoResults = std::vector<tl::expected<void, ErrorCode>>;

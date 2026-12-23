@@ -3,6 +3,7 @@
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 #include "../src/storage/distributed/kvcs/kvcs_batch_window.h"
+#include "../src/storage/distributed/kvcs/kvcs_read_pipeline.h"
 
 #include <array>
 #include <atomic>
@@ -152,6 +153,40 @@ class ScopedEfcEnvironment {
 
 KvcsObjectStorageAdapter MakeAdapter() {
     return KvcsObjectStorageAdapter(std::make_unique<MemoryDriver>());
+}
+
+TEST(KvcsReadPipelineTest, CopiesReadyKeysWhileEarlierReadIsOutstanding) {
+    KvcsReadPipeline pipeline(3);
+    const auto caller = std::this_thread::get_id();
+    std::promise<void> copied;
+    std::vector<size_t> order;
+    pipeline.Run(
+        [&] {
+            pipeline.Ready(2);
+            ASSERT_EQ(copied.get_future().wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            // Key 1 failed and must never reach the copy path.
+            pipeline.Ready(0);
+        },
+        [&](size_t index) {
+            EXPECT_EQ(std::this_thread::get_id(), caller);
+            order.push_back(index);
+            if (index == 2) copied.set_value();
+        });
+    EXPECT_EQ(order, (std::vector<size_t>{2, 0}));
+}
+
+TEST(KvcsReadPipelineTest, DrainsCompletionsBeforePropagatingReadError) {
+    KvcsReadPipeline pipeline(2);
+    size_t copies = 0;
+    EXPECT_THROW(pipeline.Run(
+                     [&] {
+                         pipeline.Ready(0);
+                         throw std::runtime_error("read failed");
+                     },
+                     [&](size_t) { ++copies; }),
+                 std::runtime_error);
+    EXPECT_EQ(copies, 1u);
 }
 
 TEST(KvcsBatchWindowTest, ForegroundTimeoutIncludesSdkMinimumWait) {
@@ -602,6 +637,7 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
     KvcsObjectStorageAdapter adapter;
     ASSERT_TRUE(adapter.Init());
     std::array<char, 6> values{'a', 'b', 'c', 'd', 'e', 'f'}, output{};
+    std::array<int, 6> notifications{};
     std::vector<ObjectGetRequest> gets;
     for (size_t i = 0; i < values.size(); ++i) {
         auto key = "window-" + std::to_string(i);
@@ -609,6 +645,10 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
             ASSERT_TRUE(adapter.Put(key, {&values[i], 1}));
         }
         gets.push_back({key, &output[i], 1});
+        gets.back().on_ready = [&, i] {
+            EXPECT_EQ(output[i], values[i]);
+            ++notifications[i];
+        };
     }
     gets[1].buffer = nullptr;
     const auto results = adapter.GetBatch(gets);
@@ -616,8 +656,10 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
     EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(results[3].error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(output, (std::array<char, 6>{'a', 0, 'c', 0, 'e', 'f'}));
+    EXPECT_EQ(notifications, (std::array<int, 6>{1, 0, 1, 0, 1, 1}));
 
     output.fill(0);
+    notifications.fill(0);
     const auto expired = adapter.GetBatchWithDeadline(gets, 1);
     ASSERT_EQ(expired.size(), gets.size());
     for (size_t i = 0; i < expired.size(); ++i) {
@@ -626,6 +668,7 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockWindowedRead) {
                   i == 1 ? ErrorCode::INVALID_PARAMS
                          : ErrorCode::KVCS_GET_BUDGET_EXHAUSTED);
         EXPECT_EQ(output[i], 0);
+        EXPECT_EQ(notifications[i], 0);
     }
 }
 

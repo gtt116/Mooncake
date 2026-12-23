@@ -149,6 +149,7 @@ Capacity monitoring uses the existing DFS settings. The defaults are a 90% high 
 | `MOONCAKE_KVCS_MOUNTPOINT_INDEX` | `0` | Both masters and all clients use the same `uint32` index for queries, writes, reads, deletes, probes, and capacity statistics. |
 | `MOONCAKE_KVCS_SYNC_WRITE` | `false` | The client waits for K to commit when enabled. |
 | `MOONCAKE_KVCS_PARALLEL_GET` | `true` | For mixed hits in `batch_get_into_multi_buffers`, the client reads M and K in parallel. Set to `false` to finish reading M before starting K. |
+| `MOONCAKE_KVCS_PIPELINE_H2D` | `true` | For K-only hits in `batch_get_into_multi_buffers`, copy each completed sub-batch to the GPU while other reads continue. Requires more than one SDK sub-batch, distinct keys, disjoint device buffers and object checksums disabled. Set to `false` before client startup to wait for all reads before copying. |
 | `MOONCAKE_KVCS_GET_TIMEOUT_MS` | `0` | Optional time limit in milliseconds for foreground KVCS batch reads. Zero uses the SDK operation timeout alone. |
 | `MOONCAKE_KVCS_MAX_PENDING_TASKS` | `16384` | The master limits the combined number of queued and running offload and promotion tasks. |
 | `MOONCAKE_KVCS_MAX_PENDING_BYTES` | `2147483648` (2 GiB) | The master limits the total bytes of those tasks. Each mooncake client independently limits the bytes it accepts per poll. The per-poll limit must accommodate the largest object. |
@@ -163,7 +164,9 @@ Capacity monitoring uses the existing DFS settings. The defaults are a 90% high 
 
 The limits on pending tasks, pending bytes, and tasks per batch are read at initialization. The environment variables accept positive decimal `uint64` values. Zero or invalid values trigger a warning and fall back to defaults. Positive master flags `--kvcs_max_pending_tasks`, `--kvcs_max_pending_bytes`, and `--kvcs_max_tasks_per_batch` take precedence over their environment variables. Raising the default queue limits from 4,096 tasks and 512 MiB to 16,384 tasks and 2 GiB reduces skipped offloads during write bursts. A backlog may hold more source memory.
 
-Set both GET options before starting the client. The client checks the read lease for M when it observes the transfer complete, independently of K. A K read requires a valid lookup when it starts. Because the key identifies immutable content, a verified K read can succeed after the lease expires. The master can evict K after expiry, in which case a read can miss.
+Set the GET options before starting the client. The client checks the read lease for M when it observes the transfer complete, independently of K. A K read requires a valid lookup when it starts. Because the key identifies immutable content, a verified K read can succeed after the lease expires. The master can evict K after expiry, in which case a read can miss.
+
+With pipelined reads, the client records `batch_get_latency_us` after the last GPU copy. On the sequential path, it records this metric before the copies. Compare the duration of the entire `batch_get_into_multi_buffers` call when measuring the effect of pipelining.
 
 The SDK operation timeout (`MOONCAKE_KVCS_OPERATION_TIMEOUT_MS`, 30 seconds by default) bounds K reads. A positive foreground budget can shorten it for `BatchGet`. On timeout, the client stops submitting new sub-batches and waits for outstanding calls to release their buffers. Affected keys return `RPC_TIMEOUT`. The foreground budget does not apply to promotions, probes or writes.
 

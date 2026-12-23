@@ -1,4 +1,5 @@
 #include "client_service.h"
+#include "storage/distributed/kvcs/kvcs_read_pipeline.h"
 #include "storage/kvcs_worker.h"
 
 #include <boost/algorithm/string.hpp>
@@ -1769,6 +1770,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<QueryResult>& query_results,
     std::unordered_map<std::string, std::vector<Slice>>& slices,
     bool group_by_target) {
+    return BatchGetImpl(object_keys, query_results, slices, group_by_target,
+                        {});
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
+    const std::vector<std::string>& object_keys,
+    const std::vector<QueryResult>& query_results,
+    std::unordered_map<std::string, std::vector<Slice>>& slices,
+    bool group_by_target, const std::function<void(size_t)>& scatter) {
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         std::vector<tl::expected<void, ErrorCode>> results;
@@ -1923,6 +1933,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     const auto& destinations = slices;
+    std::optional<KvcsReadPipeline> pipeline;
     auto read_dfs = [&] {
         auto* dfs_metric = GetDfsMetricPtr();
         const auto dfs_read_start = std::chrono::steady_clock::now();
@@ -1958,6 +1969,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             const auto& key = object_keys[index];
             dfs_read_requests.push_back(
                 {key, replica.get_dfs_descriptor(), destinations.at(key)});
+            if (pipeline) {
+                dfs_read_requests.back().on_ready = [&, index] {
+                    pipeline->Ready(index);
+                };
+            }
         }
         const auto deadline =
             kvcs_worker_ ? kvcs_worker_->GetDeadlineNs(t0_batch_get) : 0;
@@ -2039,11 +2055,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 << ", latency_us=" << dfs_read_latency_us;
     };
 
-    // Only mixed batches need a second waiter. Each path owns distinct
-    // result slots, and all destination buffers stay live through the join.
+    // Keep staging buffers live until all readers and copies have joined.
     std::future<void> kvcs_done;
     if (!dfs_reads.empty()) {
-        if (kvcs_worker_ && !pending_transfers.empty()) {
+        if (scatter && dfs_reads.size() == object_keys.size() &&
+            PipelineKvcsH2D(dfs_reads.size())) {
+            pipeline.emplace(dfs_reads.size()).Run(read_dfs, scatter);
+        } else if (kvcs_worker_ && !pending_transfers.empty()) {
             try {
                 kvcs_done = std::async(std::launch::async, read_dfs);
             } catch (const std::system_error& e) {
@@ -4596,6 +4614,11 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
 
 bool Client::ParallelKvcsGet() const {
     return kvcs_worker_ && kvcs_worker_->ParallelGet();
+}
+
+bool Client::PipelineKvcsH2D(size_t keys) const {
+    return kvcs_worker_ && !object_checksum_enabled_ &&
+           kvcs_worker_->PipelineH2D(keys);
 }
 
 void Client::StopKvcsWorker() { kvcs_worker_.reset(); }
