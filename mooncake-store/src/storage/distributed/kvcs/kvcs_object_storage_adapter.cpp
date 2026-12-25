@@ -1,16 +1,217 @@
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 
 #include <array>
+#include <algorithm>
+#include <cstring>
 #include <unordered_set>
 #include <utility>
 
 #include <glog/logging.h>
+
+#include "device/accelerator_registry.h"
+#include "environ.h"
+#include "environment_variables.h"
+#include "storage/distributed/kvcs/kvcs_scatter.h"
+#ifdef USE_CUDA
+#include <cuda.h>
+#include <cuda_runtime.h>
+#endif
 
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
 
 namespace mooncake {
 namespace {
+
+#ifdef USE_CUDA
+// A device ordinal cannot represent a thread with no current CUDA context.
+class CudaContextGuard {
+   public:
+    CudaContextGuard() = default;
+    CudaContextGuard(const CudaContextGuard&) = delete;
+    CudaContextGuard& operator=(const CudaContextGuard&) = delete;
+    ~CudaContextGuard() { Restore(); }
+
+    cudaError_t Select(int device) {
+        if (!saved_) {
+            const auto rc = cuCtxGetCurrent(&original_);
+            if (rc != CUDA_SUCCESS) {
+                LOG(ERROR) << "KVCS could not save CUDA context, rc=" << rc;
+                return rc == CUDA_ERROR_DEINITIALIZED ? cudaErrorCudartUnloading
+                                                      : cudaErrorUnknown;
+            }
+            saved_ = true;
+        }
+        const auto rc = cudaSetDevice(device);
+        LOG_IF(ERROR, rc != cudaSuccess)
+            << "KVCS could not select CUDA device=" << device << ": "
+            << cudaGetErrorString(rc);
+        return rc;
+    }
+
+    bool Restore() {
+        if (!saved_) return true;
+        saved_ = false;
+        const auto rc = cuCtxSetCurrent(original_);
+        LOG_IF(ERROR, rc != CUDA_SUCCESS)
+            << "KVCS could not restore CUDA context, rc=" << rc;
+        return rc == CUDA_SUCCESS;
+    }
+
+   private:
+    CUcontext original_ = nullptr;
+    bool saved_ = false;
+};
+
+const KvcsHostRegistration kCudaHostRegistration{
+    [](void* base, size_t size, int device) {
+        CudaContextGuard context;
+        if (context.Select(device) != cudaSuccess) return false;
+        const auto rc = cudaHostRegister(base, size, cudaHostRegisterPortable);
+        LOG_IF(WARNING, rc != cudaSuccess)
+            << "KVCS GET IOV register failed, bytes=" << size << ": "
+            << cudaGetErrorString(rc);
+        // A successful registration remains owned even if restoration fails.
+        return rc == cudaSuccess;
+    },
+    [](void* base, int device) {
+        CudaContextGuard context;
+        auto rc = context.Select(device);
+        if (rc == cudaSuccess) rc = cudaHostUnregister(base);
+        if (rc == cudaSuccess) return true;
+        if (rc == cudaErrorCudartUnloading) {
+            // Copies are drained before unregistering SDK mappings.
+            LOG(WARNING)
+                << "CUDA runtime is unloading; continue KVCS client cleanup";
+            return true;
+        }
+        LOG(ERROR) << "KVCS GET IOV unregister failed: "
+                   << cudaGetErrorString(rc);
+        return false;
+    }};
+
+KvcsScatterCopy::Completion FinishCuda(KvcsScatterCopy& copy) noexcept {
+    bool ok = true;
+    CudaContextGuard context;
+    for (auto& stream : copy.streams_) {
+        if (!stream.pending) continue;
+        auto rc = context.Select(stream.device);
+        if (rc == cudaSuccess)
+            rc =
+                cudaStreamSynchronize(static_cast<cudaStream_t>(stream.handle));
+        LOG_IF(ERROR, rc != cudaSuccess)
+            << "KVCS H2D wait failed, device=" << stream.device << ": "
+            << cudaGetErrorString(rc);
+        ok &= rc == cudaSuccess;
+        stream.pending = rc != cudaSuccess;
+    }
+    ok &= context.Restore();
+    return {ok,
+            std::none_of(copy.streams_.begin(), copy.streams_.end(),
+                         [](const auto& stream) { return stream.pending; })};
+}
+
+void DestroyCuda(KvcsScatterCopy& copy) noexcept {
+    CudaContextGuard context;
+    for (const auto& stream : copy.streams_) {
+        auto rc = context.Select(stream.device);
+        if (rc == cudaSuccess)
+            rc = cudaStreamDestroy(static_cast<cudaStream_t>(stream.handle));
+        LOG_IF(ERROR, rc != cudaSuccess)
+            << "KVCS stream destroy failed, device=" << stream.device;
+    }
+}
+#endif
+
+bool ScatterFromHost(KvcsScatterCopy& copy, const KvcsIoRequest& request,
+                     const void* data) {
+    auto* src = static_cast<const char*>(data);
+#ifdef USE_CUDA
+    if (request.device_ids.size() != request.slices.size()) return false;
+    copy.finish_ = FinishCuda;
+    copy.destroy_ = DestroyCuda;
+    CudaContextGuard context;
+    for (size_t i = 0; i < request.slices.size(); ++i) {
+        const auto& slice = request.slices[i];
+        const int device = request.device_ids[i];
+        if (device < 0) {
+            std::memcpy(slice.ptr, src, slice.size);
+        } else {
+            if (context.Select(device) != cudaSuccess) return false;
+            auto it = std::find_if(
+                copy.streams_.begin(), copy.streams_.end(),
+                [device](const auto& s) { return s.device == device; });
+            if (it == copy.streams_.end()) {
+                // Allocate the vector slot before creating the CUDA resource.
+                copy.streams_.push_back({device, nullptr});
+                cudaStream_t stream = nullptr;
+                const auto rc =
+                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+                if (rc != cudaSuccess) {
+                    copy.streams_.pop_back();
+                    LOG(ERROR) << "KVCS stream create failed: "
+                               << cudaGetErrorString(rc);
+                    return false;
+                }
+                it = std::prev(copy.streams_.end());
+                it->handle = stream;
+            }
+            it->pending = true;
+            const auto rc = cudaMemcpyAsync(
+                slice.ptr, src, slice.size, cudaMemcpyHostToDevice,
+                static_cast<cudaStream_t>(it->handle));
+            if (rc != cudaSuccess) {
+                LOG(ERROR) << "KVCS H2D submit failed, device=" << device
+                           << ", bytes=" << slice.size << ": "
+                           << cudaGetErrorString(rc);
+                return false;
+            }
+        }
+        src += slice.size;
+    }
+    return context.Restore();
+#else
+    (void)copy;
+    auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    for (const auto& slice : request.slices) {
+        if (!runtime.CopyFromHost(slice.ptr, src, slice.size)) return false;
+        src += slice.size;
+    }
+#endif
+    return true;
+}
+
+bool PrepareScatter(KvcsIoRequest& request) {
+#ifdef USE_CUDA
+    request.device_ids.reserve(request.slices.size());
+    for (const auto& slice : request.slices) {
+        cudaPointerAttributes attr{};
+        const auto rc = cudaPointerGetAttributes(&attr, slice.ptr);
+        if (rc == cudaErrorNoDevice) {
+            // No device is visible to this process, so these are host slices.
+            // Other CUDA errors do not establish that a pointer is host memory.
+            cudaGetLastError();
+            request.device_ids.assign(request.slices.size(), -1);
+            break;
+        }
+        if (rc != cudaSuccess) {
+            LOG(ERROR) << "KVCS destination lookup failed: "
+                       << cudaGetErrorString(rc);
+            return false;
+        }
+        int device = -1;
+        if (attr.type == cudaMemoryTypeDevice ||
+            attr.type == cudaMemoryTypeManaged) {
+            if (attr.device < 0) return false;
+            device = attr.device;
+            request.host_registration = &kCudaHostRegistration;
+        }
+        request.device_ids.push_back(device);
+    }
+#endif
+    request.scatter = ScatterFromHost;
+    return true;
+}
 
 template <typename T>
 std::vector<tl::expected<T, ErrorCode>> Errors(size_t count, ErrorCode error) {
@@ -50,6 +251,11 @@ KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(
     : driver_(std::move(driver)) {}
 
 KvcsObjectStorageAdapter::~KvcsObjectStorageAdapter() = default;
+
+bool KvcsObjectStorageAdapter::SupportsScatterRead() const {
+    return Environ::ReadOr(KvcsEnvironmentVariables::MOONCAKE_KVCS_IOV_READ,
+                           false);
+}
 
 tl::expected<ObjectKey, ErrorCode> KvcsObjectStorageAdapter::EncodeKey(
     std::string_view logical_key) const {
@@ -210,16 +416,38 @@ KvcsObjectStorageAdapter::GetBatchWithDeadline(
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
         auto key = EncodeKey(request.logical_key);
-        if (!key || !request.buffer || request.size == 0 ||
-            request.size > driver_->MaxValueSize()) {
+        if (!key || (!request.buffer && request.destinations.empty()) ||
+            request.size == 0 || request.size > driver_->MaxValueSize()) {
             results[i] = tl::make_unexpected(key ? ErrorCode::INVALID_PARAMS
                                                  : key.error());
             continue;
         }
-        gets.push_back({std::move(*key),
-                        {{request.buffer, request.size}},
-                        request.size,
-                        request.on_ready});
+        KvcsIoRequest get{std::move(*key), {}, request.size, request.on_ready};
+        if (request.destinations.empty()) {
+            get.slices.push_back({request.buffer, request.size});
+        } else {
+            size_t remaining = request.size;
+            for (const auto& slice : request.destinations) {
+                if (!remaining) break;
+                if (!slice.size) continue;
+                const size_t bytes = std::min(remaining, slice.size);
+                if (!slice.ptr ||
+                    bytes >
+                        UINTPTR_MAX - reinterpret_cast<uintptr_t>(slice.ptr))
+                    break;
+                get.slices.push_back({slice.ptr, bytes});
+                remaining -= bytes;
+            }
+            if (remaining) {
+                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            if (!PrepareScatter(get)) {
+                results[i] = tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
+                continue;
+            }
+        }
+        gets.push_back(std::move(get));
         get_indices.push_back(i);
     }
     RunKvcsBatch<size_t>(

@@ -18,6 +18,7 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
     KvcsObjectStorageAdapter() = default;
     explicit KvcsObjectStorageAdapter(std::unique_ptr<KvcsDriver> driver);
     ~KvcsObjectStorageAdapter() override;
+    bool SupportsScatterRead() const override;
 
     tl::expected<void, ErrorCode> Put(const std::string& logical_key,
                                       std::span<const char> data) override;

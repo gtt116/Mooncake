@@ -2,6 +2,7 @@
 #include "storage/distributed/kvcs/kvcs_capacity_provider.h"
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 #include "storage/distributed/kvcs/kvcs_efc_target.h"
+#include "storage/distributed/kvcs/kvcs_scatter.h"
 #include "../src/storage/distributed/kvcs/kvcs_batch_window.h"
 #include "../src/storage/distributed/kvcs/kvcs_read_pipeline.h"
 
@@ -19,6 +20,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
 
 namespace mooncake {
 namespace {
@@ -89,6 +93,13 @@ class MemoryDriver final : public KvcsDriver {
             if (request.size != it->second.size()) {
                 results.emplace_back(
                     tl::make_unexpected(ErrorCode::FILE_READ_FAIL));
+                continue;
+            }
+            if (request.scatter) {
+                results.emplace_back(
+                    ScatterOne(request, it->second.data())
+                        ? tl::expected<void, ErrorCode>{}
+                        : tl::unexpected(ErrorCode::TRANSFER_FAIL));
                 continue;
             }
             for (const auto& slice : request.slices) {
@@ -398,6 +409,75 @@ TEST(KvcsObjectStorageAdapterTest, PutGetAndRemove) {
     auto missing = adapter.GetBatch({{"key", output.data(), output.size()}});
     ASSERT_FALSE(missing[0]);
     EXPECT_EQ(missing[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+}
+
+TEST(KvcsObjectStorageAdapterTest, ScatterTrimsCapacityAndPreservesGuards) {
+    auto adapter = MakeAdapter();
+    ASSERT_TRUE(adapter.Init());
+    const std::string value = "12345678";
+    ASSERT_TRUE(adapter.Put("key", value));
+    std::array<char, 16> output;
+    output.fill('z');
+    const std::array<Slice, 3> slices{
+        {{output.data() + 10, 3}, {nullptr, 0}, {output.data() + 1, 8}}};
+    const auto results = adapter.GetBatch({{"key", nullptr, 8, {}, slices}});
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(*results[0], 8);
+    EXPECT_EQ(std::string(output.data(), output.size()), "z45678zzzz123zzz");
+    const std::array<Slice, 1> short_slices{{{output.data(), 7}}};
+    const auto invalid =
+        adapter.GetBatch({{"key", nullptr, 8, {}, short_slices}});
+    ASSERT_FALSE(invalid[0]);
+    EXPECT_EQ(invalid[0].error(), ErrorCode::INVALID_PARAMS);
+}
+
+#ifdef USE_CUDA
+TEST(KvcsObjectStorageAdapterTest, GpuScatterCompletesBeforeReturn) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
+        GTEST_SKIP() << "No CUDA device";
+    void* allocation = nullptr;
+    ASSERT_EQ(cudaMalloc(&allocation, 16), cudaSuccess);
+    const auto free_device = [](void* ptr) {
+        EXPECT_EQ(cudaFree(ptr), cudaSuccess);
+    };
+    std::unique_ptr<void, decltype(free_device)> owner(allocation, free_device);
+    auto* bytes = static_cast<char*>(allocation);
+    ASSERT_EQ(cudaMemset(bytes, 'z', 16), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto adapter = MakeAdapter();
+    ASSERT_TRUE(adapter.Init());
+    const std::string value = "12345678";
+    ASSERT_TRUE(adapter.Put("key", value));
+    const std::array<Slice, 2> slices{{{bytes + 10, 3}, {bytes + 1, 8}}};
+    int before = -1, after = -1;
+    ASSERT_EQ(cudaGetDevice(&before), cudaSuccess);
+    const auto results = adapter.GetBatch({{"key", nullptr, 8, {}, slices}});
+    ASSERT_TRUE(results[0]);
+    ASSERT_EQ(cudaGetDevice(&after), cudaSuccess);
+    EXPECT_EQ(before, after);
+    std::array<char, 16> actual{};
+    ASSERT_EQ(
+        cudaMemcpy(actual.data(), bytes, actual.size(), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(std::string(actual.data(), actual.size()), "z45678zzzz123zzz");
+}
+#endif
+
+TEST(KvcsBatchWindowTest, OverlapInLaterSlicesSerializesBatches) {
+    KvcsBatchWindow window(2);
+    std::array<char, 4> output{};
+    const std::array<KvcsIoRequest, 2> requests{
+        {{"a", {{output.data(), 1}, {output.data() + 2, 1}}, 2},
+         {"b", {{output.data() + 1, 1}, {output.data() + 2, 1}}, 2}}};
+    const std::array<size_t, 2> indices{0, 1};
+    const auto caller = std::this_thread::get_id();
+    KvcsIoResults results(2);
+    window.Run(requests, indices, 1, INT64_MAX, results, [&](size_t i, size_t) {
+        EXPECT_EQ(std::this_thread::get_id(), caller);
+        output[2] = 'a' + i;
+    });
+    EXPECT_EQ(output[2], 'b');
 }
 
 TEST(KvcsObjectStorageAdapterTest, RejectsOversizeBeforeProviderWrite) {
