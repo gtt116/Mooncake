@@ -2063,7 +2063,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetImpl(
             pipeline.emplace(dfs_reads.size()).Run(read_dfs, scatter);
         } else if (kvcs_worker_ && !pending_transfers.empty()) {
             try {
-                kvcs_done = std::async(std::launch::async, read_dfs);
+                // Deferred work starts at get(), after all transfers join.
+                kvcs_done =
+                    std::async(ParallelKvcsGet() ? std::launch::async
+                                                 : std::launch::deferred,
+                               read_dfs);
             } catch (const std::system_error& e) {
                 LOG(WARNING) << "Falling back to serial KVCS GET: " << e.what();
                 kvcs_done = std::async(std::launch::deferred, read_dfs);
@@ -5421,6 +5425,11 @@ ErrorCode Client::TransferRead(const Replica::Descriptor& replica_descriptor,
 
     return TransferData(replica_descriptor, slices, TransferRequest::READ,
                         intent);
+}
+
+bool Client::SupportsKvcsScatterRead() const {
+    return !object_checksum_enabled_ && dfs_storage_backend_ &&
+           dfs_storage_backend_->SupportsKvcsScatterRead();
 }
 
 ErrorCode Client::ReadDfsReplica(const std::string& key,

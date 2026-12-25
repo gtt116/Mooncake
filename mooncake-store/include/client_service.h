@@ -765,6 +765,7 @@ class Client {
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
     bool ParallelKvcsGet() const;
+    bool SupportsKvcsScatterRead() const;
     void StopKvcsWorker();
 
     /**

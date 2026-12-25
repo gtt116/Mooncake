@@ -74,6 +74,10 @@ class DistributedStorageBackend : public StorageBackendInterface {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
 
+    bool SupportsKvcsScatterRead() const {
+        return UsesKvcs() && object_storage_adapter_->SupportsScatterRead();
+    }
+
     tl::expected<void, ErrorCode> Init() override;
 
     tl::expected<int64_t, ErrorCode> BatchOffload(

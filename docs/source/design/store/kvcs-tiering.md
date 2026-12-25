@@ -193,3 +193,120 @@ To retain a nonzero index during an upgrade, set it explicitly. Keeping the same
 | Disable KVCS or saturate its queue. | Non-KVCS reads and writes, SSD offload, regular DFS, `COPY`, `MOVE`, node departure, and HA regression tests pass. |
 
 Monitor writes skipped after a query hit, actual write volume, pending bytes, maximum queue wait, degraded writes, promotions, evictions, breaker state, probe outcomes, and pending deletes.
+
+## 8. RFC draft: KVCS GET IOV to GPU
+
+This extension targets `gtt116/Mooncake:kvcs/v0.3.14` for Aone 90754571.
+It adapts the callback approach and SDK region API from internal Mooncake MR
+32375158 to this baseline. It is an opt-in data-path change requiring review
+and GPU performance evidence before enabling it in production.
+
+### Configuration and scope
+
+| Environment variable | Default | Accepted values | Effect |
+| --- | --- | --- | --- |
+| `MOONCAKE_KVCS_IOV_READ` | `false` | `true`, `false`, `1`, `0` | Pass full-object KVCS batch-read destinations to the SDK memory-constructor callback, including the GPU slices supplied by `batch_get_into_multi_buffers`. |
+| `MOONCAKE_KVCS_PIN_GET_IOV` | `true` | `true`, `false`, `1`, `0` | On the first GPU scatter read, attempt to register each SDK GET mapping once with `cudaHostRegisterPortable`. Has no effect without IOV reads. |
+
+Set these variables before creating the client and keep them fixed during its
+lifetime. Defaults preserve the existing staged read path. Range reads and
+other storage adapters keep their existing paths. Python signatures, object
+keys, checksums, replica metadata, and the master wire protocol are unchanged.
+Duplicate keys use the existing verified-result fan-out path. With IOV reads
+disabled, eligible staged reads retain `MOONCAKE_KVCS_PIPELINE_H2D` behavior.
+IOV reads notify completion once per successful key after its copies finish;
+failed reads do not publish a ready buffer.
+
+With `MOONCAKE_STORE_CHECKSUM=1`, multi-buffer reads use host staging and
+verify the checksum before copying to GPU destinations. IOV reads can still
+fill the host staging buffer. This preserves the existing staged-read
+verification boundary; the final H2D copy is not separately verified.
+
+**C++ ABI change:** `ObjectGetRequest`, `KvcsIoRequest`, `KvcsHostRegistration`,
+and the internal
+`ObjectStorageAdapter` vtable change. Rebuild native consumers and the Python
+wheel together; do not mix old and new C++ libraries in one process. Old and
+new client processes can use the same master and KVCS namespace. This section
+is the local RFC draft; it does not represent an approved or filed RFC issue.
+
+### Ownership and completion
+
+The SDK owns the region descriptors and mappings until client destruction.
+Mooncake only queries `KVCS_WORKER_GET`; SET mappings are not registered.
+Registration is attempted once per client, and only successful registrations
+are owned by that client. Partial registration failure keeps pageable copies
+available for the remaining regions. CMake detects the extension API, and a
+weak symbol permits running against a compatible older shared SDK without
+that symbol. Builds with the older SDK retain callback copying without pinning;
+builds without the SDK retain the unsupported adapter stub.
+
+Registration selects a destination GPU and remembers that device for
+unregistration. Registration, copies, waits, and cleanup restore the caller's
+CUDA context, including an initially unbound thread. They do not restore a
+missing context by selecting device 0. CUDA client targets link the CUDA driver
+API; CPU-only builds and the master do not gain this dependency.
+
+Each active batch exclusively borrows a driver-owned copy context. The context
+reuses a nonblocking CUDA stream for each destination device. The callback
+submits every hit, then waits on all used streams before returning, including
+after a partial submission failure. Registering the mapping does **not** extend
+the lifetime of a payload: the SDK may reuse its bytes as soon as the callback
+returns. A copy or wait failure becomes `TRANSFER_FAIL`, never a cache miss.
+Positive callback entries with a wrong length become `FILE_READ_FAIL`.
+Completed entries are not copied again on subsequent SDK callbacks. Unfinished
+entries use batched `get_into` fallbacks within the original absolute deadline
+to distinguish misses from service errors. Each fallback group's total buffer
+size is bounded by `MOONCAKE_KVCS_MAX_VALUE_SIZE`, preserving the per-worker
+scratch limit. Overlapping destination slices serialize sub-batches.
+
+Host scatter reads also work in CUDA builds when CUDA explicitly reports that
+no device is visible. Other pointer-query errors remain read failures. Mixed
+transfer/KVCS reads honor `MOONCAKE_KVCS_PARALLEL_GET` with IOV enabled or
+disabled: `false` completes the transfers before starting KVCS, using the
+original batch deadline rather than granting a fresh timeout.
+
+The caller must stop and join read users before closing the client, as required
+by the synchronous client lifetime contract. Teardown drains and destroys copy
+streams, unregisters successful registrations, then destroys the SDK client.
+A completion error permanently excludes its copy context from reuse. It does
+not prevent cleanup once all submitted work is confirmed complete, including
+when device restoration fails after a successful wait or a later drain succeeds.
+If completion cannot be confirmed or unregistering fails, the driver logs an error and deliberately
+retains the affected resources and SDK mappings until process exit. It must not
+unmap memory that CUDA could still own. This retention does not extend callback
+payload validity or provide recovery from a broken CUDA context; such a client
+should not be reused.
+
+Create CUDA and Mooncake clients inside each spawned worker. Do not initialize
+CUDA or a live SDK client in a parent and then fork it. The vLLM connector can
+continue passing its existing per-layer GPU pointers through the multi-buffer
+API; no connector API change is required by this design. Actual vLLM startup,
+concurrent workers, and shutdown still require integration validation.
+
+### Validation and performance gate
+
+Build and run `kvcs_scatter_test`, `kvcs_object_storage_adapter_test`, and, when
+the SDK is available, `kvcs_capi_scatter_test`. The latter substitutes the SDK
+C boundary to test the production driver without EFC. CUDA tests skip when
+hardware is unavailable. `VLOG(1)` reports batch keys and registered-source
+hits; initialization reports successful region registrations.
+
+With a CUDA wheel, torch, a KVCS-enabled master, and EFC, run:
+
+```bash
+MOONCAKE_KVCS_IOV_READ=true MOONCAKE_KVCS_PIN_GET_IOV=true \
+  python mooncake-store/tests/e2e/kvcs_iov_gpu.py \
+  --host "$CLIENT_HOST" --master "$MASTER_ADDR" --workers 2
+```
+
+The script uses independent spawned clients and checks disjoint GPU slices,
+guard bytes, repeated reads, partial misses, and duplicate-key fan-out. It
+prints per-worker latency measurements after warmup. For measurement use, for
+example, `--bytes 1048576 --iterations 100`. Compare the base wheel and changed
+wheel on the same machine in alternating order for at least five runs each.
+Measure defaults first, then the tuned configuration above; also disable
+pinning with `MOONCAKE_KVCS_PIN_GET_IOV=false` to isolate its effect. Record SDK,
+CUDA, GPU, worker and batch-window settings, median latency, and min/max spread.
+This is an end-to-end read measurement, not isolated H2D bandwidth. No speedup
+is claimed without these measurements. Benchmarking against the original base
+and a full vLLM run remain acceptance requirements beyond the fake-SDK tests.

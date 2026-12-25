@@ -94,9 +94,10 @@ class KvcsBatchWindow {
         std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
         ranges.reserve(indices.size());
         for (auto i : indices) {
-            const auto& slice = destinations[i].slices.front();
-            const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
-            ranges.emplace_back(begin, begin + slice.size);
+            for (const auto& slice : destinations[i].slices) {
+                const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+                ranges.emplace_back(begin, begin + slice.size);
+            }
         }
         std::sort(ranges.begin(), ranges.end());
         for (size_t i = 1; i < ranges.size(); ++i)

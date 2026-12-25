@@ -150,6 +150,8 @@ struct DistributedStorageEnvironmentVariables {
 };
 
 struct KvcsEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_IOV_READ);
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_PIN_GET_IOV);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_SYNC_WRITE);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_PARALLEL_GET);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_PIPELINE_H2D);
