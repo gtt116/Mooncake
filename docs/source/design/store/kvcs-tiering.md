@@ -235,10 +235,13 @@ The SDK owns the region descriptors and mappings until client destruction.
 Mooncake only queries `KVCS_WORKER_GET`; SET mappings are not registered.
 Registration is attempted once per client, and only successful registrations
 are owned by that client. Partial registration failure keeps pageable copies
-available for the remaining regions. CMake detects the extension API, and a
-weak symbol permits running against a compatible older shared SDK without
-that symbol. Builds with the older SDK retain callback copying without pinning;
-builds without the SDK retain the unsupported adapter stub.
+available for the remaining regions. Mooncake resolves `kvcs_ll_get_iov_regions`
+dynamically from the loaded `libkvcs` object providing `kvcs_ll_create` (via
+`dladdr` + `dlopen(..., RTLD_NOLOAD)` + `dlsym`, with weak-symbol support when
+compiled against newer headers), so wheels built against `libkvcs 0.6.0`
+automatically enable GET IOV pinning when deployed with `libkvcs 1.0.5+` at
+runtime while safely falling back to unpinned callback copying on older SDKs.
+Builds without the SDK retain the unsupported adapter stub.
 
 Registration selects a destination GPU and remembers that device for
 unregistration. Registration, copies, waits, and cleanup restore the caller's
