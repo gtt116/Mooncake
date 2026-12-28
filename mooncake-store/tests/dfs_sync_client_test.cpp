@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "client_service.h"
+#include "crc_checksum.h"
 #include "real_client.h"
 #include "device/accelerator_registry.h"
 #include "../src/config/client_object_checksum_config.h"
@@ -486,8 +487,14 @@ TEST_F(KvcsTieringClientTest, NotifiesAfterScatteringStagedRead) {
         EXPECT_EQ(std::string(left, 2) + std::string(right, 2), "abcd");
         ++copies;
     };
-    ASSERT_TRUE(backend_->BatchRead({request})[0]);
-    EXPECT_EQ(copies, 1);
+    for (const char* iov : {"false", "true"}) {
+        SetEnv("MOONCAKE_KVCS_IOV_READ", iov);
+        copies = 0;
+        std::memset(left, 0, sizeof(left));
+        std::memset(right, 0, sizeof(right));
+        ASSERT_TRUE(backend_->BatchRead({request})[0]);
+        EXPECT_EQ(copies, 1);
+    }
 }
 
 TEST_P(KvcsMultiBufferGetTest, MixedReadPreservesOrderAndIsolatesTimeouts) {
@@ -558,6 +565,54 @@ TEST_P(KvcsMultiBufferGetTest, DuplicateKeyPromotedDuringBatchQuery) {
     disk_->get_error = ErrorCode::KVCS_GET_BUDGET_EXHAUSTED;
     EXPECT_EQ(read(), (std::vector<int>{toInt(ErrorCode::RPC_TIMEOUT), 4}));
     EXPECT_EQ(std::string_view(dst, 8), "????abcd");
+}
+
+TEST_P(KvcsMultiBufferGetTest, ChecksumControlsDirectReadAndDestinationWrites) {
+    struct SnapshotClient : RealClient {
+        std::vector<tl::expected<QueryResult, ErrorCode>> snapshots;
+        decltype(snapshots) batch_query(
+            const std::vector<std::string>&) override {
+            return snapshots;
+        }
+    } store;
+    ASSERT_NO_FATAL_FAILURE(InitStore(store));
+    std::string value = "abcd";
+    std::vector<Slice> source{{value.data(), value.size()}};
+    ASSERT_TRUE(writer_->Put("checksum", source, DfsOnlyConfig()));
+    auto query = QueryDfsOnly("checksum");
+    ASSERT_TRUE(query);
+    const auto crc = ComputeCrcChecksum(value.data(), value.size());
+    const bool checksum = ClientObjectChecksumConfig::IsEnabledAtFirstUse();
+    auto buffer = store.allocate_client_buffer(8);
+    ASSERT_TRUE(buffer);
+    auto* destination = static_cast<char*>(buffer->ptr());
+
+    for (bool iov : {false, true}) {
+        SetEnv("MOONCAKE_KVCS_IOV_READ", iov ? "true" : "false");
+        EXPECT_EQ(writer_->SupportsKvcsScatterRead(), iov && !checksum);
+        for (const auto expected : std::array<std::optional<uint64_t>, 3>{
+                 crc, crc ^ uint64_t{1}, std::nullopt}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "iov=" << iov << ", checksum=" << checksum
+                         << ", expected=" << expected.value_or(0));
+            store.snapshots.clear();
+            store.snapshots.emplace_back(QueryResult(
+                std::vector(query->replicas), query->lease_timeout, expected));
+            std::memset(destination, '?', 8);
+            const auto results = store.batch_get_into_multi_buffers(
+                {"checksum"}, {{destination, destination + 4}}, {{2, 2}},
+                false);
+            ASSERT_EQ(results.size(), 1);
+            if (checksum && expected && *expected != crc) {
+                EXPECT_EQ(results[0], toInt(ErrorCode::CHECKSUM_MISMATCH));
+                // No scatter to the final buffers may precede verification.
+                EXPECT_EQ(std::string_view(destination, 8), "????????");
+            } else {
+                EXPECT_EQ(results[0], 4);
+                EXPECT_EQ(std::string_view(destination, 8), "ab??cd??");
+            }
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,

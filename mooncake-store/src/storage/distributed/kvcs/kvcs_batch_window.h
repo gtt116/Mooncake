@@ -67,12 +67,17 @@ class KvcsBatchWindow {
             return;
         }
         const auto slots = std::min(width_, batches);
-        std::latch done(slots);
+        if (slots <= 1) {
+            drain();
+            return;
+        }
+        const auto helpers = slots - 1;
+        std::latch done(helpers);
         size_t submitted = 0;
         try {
             std::call_once(
                 init_, [&] { pool_ = std::make_unique<ThreadPool>(width_); });
-            for (; submitted < slots; ++submitted) {
+            for (; submitted < helpers; ++submitted) {
                 pool_->enqueue([&] {
                     drain();
                     done.count_down();
@@ -81,22 +86,25 @@ class KvcsBatchWindow {
         } catch (...) {
             LOG_EVERY_N(WARNING, 100)
                 << "KVCS batch window could only start " << submitted << " of "
-                << slots << " tasks";
-            if (!submitted) drain();
-            done.count_down(slots - submitted);
+                << helpers << " tasks";
+            done.count_down(helpers - submitted);
         }
+        drain();
         done.wait();
     }
 
    private:
     static bool Overlap(std::span<const KvcsIoRequest> destinations,
                         std::span<const size_t> indices) {
+        size_t total_slices = 0;
+        for (auto i : indices) total_slices += destinations[i].slices.size();
         std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
-        ranges.reserve(indices.size());
+        ranges.reserve(total_slices);
         for (auto i : indices) {
-            const auto& slice = destinations[i].slices.front();
-            const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
-            ranges.emplace_back(begin, begin + slice.size);
+            for (const auto& slice : destinations[i].slices) {
+                const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+                ranges.emplace_back(begin, begin + slice.size);
+            }
         }
         std::sort(ranges.begin(), ranges.end());
         for (size_t i = 1; i < ranges.size(); ++i)

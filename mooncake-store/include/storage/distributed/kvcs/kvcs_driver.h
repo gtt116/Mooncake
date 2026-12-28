@@ -41,6 +41,13 @@ inline ObjectKey EncodeKvcsKey(std::string_view logical_key) {
     return encoded;
 }
 
+class KvcsScatterCopy;
+
+struct KvcsHostRegistration {
+    bool (*pin)(void*, size_t, int device);
+    bool (*unpin)(void*, int device);
+};
+
 struct KvcsIoRequest {
     ObjectKey logical_key;
     std::vector<Slice> slices;
@@ -48,6 +55,10 @@ struct KvcsIoRequest {
     // GET only. Notify once per full read. Callbacks can run concurrently
     // on batch workers or inline on the thread calling BatchGet.
     std::function<void()> on_ready{};
+    bool (*scatter)(KvcsScatterCopy&, const KvcsIoRequest&,
+                    const void*) = nullptr;
+    std::vector<int> device_ids{};
+    const KvcsHostRegistration* host_registration = nullptr;
 };
 
 using KvcsIoResults = std::vector<tl::expected<void, ErrorCode>>;

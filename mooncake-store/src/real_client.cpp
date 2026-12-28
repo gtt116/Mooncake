@@ -1610,6 +1610,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
+            // KVCS-only mode does not use FileStorage's 1.25 GiB local SSD
+            // staging buffer (especially with PR #12 zero-copy IOV read).
+            // Shrink default to 64 MiB unless explicitly overridden by env.
+            if (!enable_ssd_offload && !globalConfig().ascend_use_fabric_mem &&
+                std::getenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES") ==
+                    nullptr) {
+                file_storage_config.local_buffer_size = 64 * kMB;
+            }
         }
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
@@ -8581,6 +8589,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     bool has_memory = false;
+    const bool kvcs_scatter_read = client_->SupportsKvcsScatterRead();
     valid_operations.reserve(num_keys);
     auto local_endpoints = client_->GetLocalEndpoints();
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
@@ -8631,8 +8640,10 @@ RealClient::batch_get_into_multi_buffers_internal(
         const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica() || replica.is_nof_replica()) {
-            // MEMORY / NOF: RDMA directly to the user buffers.
+        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            (replica.is_dfs_replica() && kvcs_scatter_read)) {
+            // KVCS can consume the same GPU scatter destinations in its
+            // callback.
             has_memory |= replica.is_memory_replica();
             for (size_t j = 0; j < buffers.size(); ++j) {
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});

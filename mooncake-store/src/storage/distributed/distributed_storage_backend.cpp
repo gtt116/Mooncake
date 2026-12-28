@@ -788,6 +788,7 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         std::vector<std::vector<char>> staging_buffers;
         std::vector<size_t> staging_request_positions;
         std::vector<size_t> request_indices;
+        const bool kvcs_scatter_read = SupportsKvcsScatterRead();
         object_requests.reserve(requests.size());
         staging_buffers.reserve(requests.size());
         staging_request_positions.reserve(requests.size());
@@ -804,7 +805,8 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             }
             void* buffer = request.slices.front().ptr;
             size_t staging_position = std::numeric_limits<size_t>::max();
-            if (request.slices.size() > 1) {
+            const bool scatter = !request.range_read && kvcs_scatter_read;
+            if (!scatter && request.slices.size() > 1) {
                 staging_position = staging_buffers.size();
                 staging_buffers.emplace_back(
                     static_cast<size_t>(desc.object_size));
@@ -812,8 +814,9 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
             }
             object_requests.push_back(
                 {request.key, buffer, static_cast<size_t>(desc.object_size)});
-            if (request.slices.size() == 1)
+            if (scatter || request.slices.size() == 1)
                 object_requests.back().on_ready = request.on_ready;
+            if (scatter) object_requests.back().destinations = request.slices;
             staging_request_positions.push_back(staging_position);
             request_indices.push_back(index);
         }

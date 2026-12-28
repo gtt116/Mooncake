@@ -31,6 +31,9 @@ struct ObjectGetRequest {
     void* buffer = nullptr;
     size_t size = 0;
     std::function<void()> on_ready{};
+    // Borrowed until the synchronous batch returns; used only by adapters
+    // advertising scatter reads. Capacity may exceed the requested size.
+    std::span<const Slice> destinations{};
 };
 
 using ObjectStorageIoResults = std::vector<tl::expected<void, ErrorCode>>;
@@ -47,6 +50,7 @@ using ObjectStorageIoResults = std::vector<tl::expected<void, ErrorCode>>;
 class ObjectStorageAdapter {
    public:
     virtual ~ObjectStorageAdapter() = default;
+    virtual bool SupportsScatterRead() const { return false; }
 
     virtual tl::expected<void, ErrorCode> Put(const std::string& logical_key,
                                               std::span<const char> data) = 0;

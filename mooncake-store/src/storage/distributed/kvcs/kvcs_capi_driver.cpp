@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,9 +18,13 @@
 #include "environment_variables.h"
 #include "kvcs_batch_window.h"
 #include "storage/distributed/kvcs/kvcs_driver.h"
+#include "storage/distributed/kvcs/kvcs_scatter.h"
 
 #ifdef MOONCAKE_HAVE_KVCS_SDK
 #include <kvcs_capi.h>
+#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
+#pragma weak kvcs_ll_get_iov_regions
+#endif
 #endif
 
 namespace mooncake {
@@ -36,7 +41,9 @@ struct Config {
     int read_window = 8;
     int write_window = 8;
     int get_workers = 8;
-    int set_workers = 8;
+    // Write path is off the foreground GET path; defaulting to 1 SET worker
+    // avoids ~40% unused SHM/RSS per client (override via MOONCAKE_KVCS_SET_WORKERS).
+    int set_workers = 1;
     int simple_workers = 1;
     uint64_t operation_timeout_ms = 30000;
     int64_t probe_deadline_ns = 0;
@@ -192,6 +199,24 @@ class KvcsLowLevelDriver final : public KvcsDriver {
           read_window_(config_.read_window),
           write_window_(config_.write_window) {}
     ~KvcsLowLevelDriver() override {
+        // BatchGet is synchronous: owners must join callers before destruction.
+        // Destroy copy streams before releasing the registered SDK mappings.
+        bool drained = true;
+        for (auto& slot : copies_) drained &= slot.copy->Drain();
+        if (!drained) {
+            // CUDA no longer guarantees completion. Preserve both streams and
+            // their source mappings until process exit instead of unmapping.
+            for (auto& slot : copies_) (void)slot.copy.release();
+            LOG(ERROR)
+                << "KVCS retains CUDA resources and client after drain failure";
+            return;
+        }
+        copies_.clear();
+        if (!registration_.Unregister()) {
+            LOG(ERROR) << "KVCS retains client mappings after GET IOV "
+                          "unregister failure";
+            return;
+        }
         if (client_) kvcs_ll_client_destroy(client_);
     }
 
@@ -381,14 +406,28 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         auto valid_indices = CollectValidIndices(
             requests,
             [this](const auto& request) {
-                return request.slices.size() == 1 && Valid(request) &&
-                       request.size <=
-                           UINTPTR_MAX - reinterpret_cast<uintptr_t>(
-                                             request.slices.front().ptr);
+                return (request.scatter || request.slices.size() == 1) &&
+                       Valid(request);
             },
             results);
 
         auto fetch = [&](size_t begin, size_t count) {
+            const std::span<const size_t> sub_indices(
+                valid_indices.data() + begin, count);
+            if (std::any_of(sub_indices.begin(), sub_indices.end(),
+                            [&](size_t index) {
+                                return requests[index].scatter != nullptr;
+                            })) {
+                auto completed =
+                    ReadScatter(requests, sub_indices, deadline, limited);
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t index = sub_indices[i];
+                    results[index] = std::move(completed[i]);
+                    if (results[index] && requests[index].on_ready)
+                        requests[index].on_ready();
+                }
+                return;
+            }
             std::vector<kvcs_ll_get_item_t> items(count);
             std::vector<void*> buffers(count);
             std::vector<size_t> capacities(count);
@@ -488,6 +527,185 @@ class KvcsLowLevelDriver final : public KvcsDriver {
     }
 
    private:
+    void PinGetRegions(const KvcsIoRequest& request) {
+        if (!request.host_registration) return;
+        std::call_once(pin_once_, [&] {
+            if (!Environ::ReadOr(
+                    KvcsEnvironmentVariables::MOONCAKE_KVCS_PIN_GET_IOV, true))
+                return;
+#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
+            if (kvcs_ll_get_iov_regions) {
+                const kvcs_iov_region_t* regions = nullptr;
+                size_t count = 0;
+                const int rc = kvcs_ll_get_iov_regions(client_, KVCS_WORKER_GET,
+                                                       &regions, &count);
+                if (rc == 0 && regions && count) {
+                    std::vector<Slice> mappings;
+                    mappings.reserve(count);
+                    for (size_t i = 0; i < count; ++i)
+                        mappings.push_back({regions[i].base, regions[i].size});
+                    const auto device = std::find_if(
+                        request.device_ids.begin(), request.device_ids.end(),
+                        [](int id) { return id >= 0; });
+                    registration_.Register(
+                        mappings, *request.host_registration,
+                        device == request.device_ids.end() ? -1 : *device);
+                    LOG(INFO) << "KVCS registered GET IOV regions="
+                              << registration_.Regions().size() << "/" << count;
+                    return;
+                }
+                LOG(WARNING) << "KVCS GET IOV query failed or empty, rc=" << rc;
+            }
+#endif
+            LOG(INFO) << "KVCS GET IOV registration unavailable; using "
+                         "pageable copies";
+        });
+    }
+
+    struct CopyLease {
+        KvcsLowLevelDriver& owner;
+        size_t index;
+        KvcsScatterCopy& copy;
+        ~CopyLease() {
+            // Reclaim failed slots that have safely drained so transient CUDA
+            // errors do not grow copies_ without bound; undrained slots remain
+            // isolated until driver teardown.
+            std::unique_ptr<KvcsScatterCopy> retired;
+            const bool reclaimable = copy.failed_ && copy.Drain();
+            {
+                std::lock_guard lock(owner.copies_mutex_);
+                if (reclaimable) {
+                    retired = std::move(owner.copies_[index].copy);
+                    owner.copies_[index].copy =
+                        std::make_unique<KvcsScatterCopy>();
+                }
+                owner.copies_[index].busy = false;
+            }
+        }
+    };
+
+    CopyLease BorrowCopy() {
+        std::lock_guard lock(copies_mutex_);
+        size_t i = 0;
+        for (; i < copies_.size(); ++i)
+            if (!copies_[i].busy && !copies_[i].copy->failed_) break;
+        if (i == copies_.size())
+            copies_.push_back({std::make_unique<KvcsScatterCopy>(), false});
+        copies_[i].busy = true;
+        return {*this, i, *copies_[i].copy};
+    }
+
+    KvcsIoResults ReadScatter(std::span<const KvcsIoRequest> requests,
+                              std::span<const size_t> indices,
+                              int64_t deadline, bool limited) {
+        const size_t batch_size = indices.size();
+        std::vector<kvcs_ll_get_item_t> items(batch_size);
+        bool gpu = false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            const auto& request = requests[indices[i]];
+            PinGetRegions(request);
+            gpu |= request.host_registration != nullptr;
+            items[i] = {.key = request.logical_key.c_str()};
+        }
+        auto lease = BorrowCopy();
+        KvcsScatterBatch batch(
+            requests, gpu ? registration_.Regions() : std::span<const Slice>{},
+            &lease.copy, indices, /*allow_contiguous_fallback=*/true);
+        auto read_error = [&](ErrorCode error) {
+            return error == ErrorCode::RPC_TIMEOUT
+                       ? KvcsReadTimeout(limited, deadline - SteadyClockNs())
+                       : error;
+        };
+        const int call = kvcs_ll_batch_get(
+            client_, items.data(), static_cast<int>(items.size()),
+            KvcsScatterBatch::Receive, &batch, deadline, &options_);
+        if (call < 0)
+            return Errors<KvcsIoResults>(batch_size,
+                                         read_error(CallError(call)));
+        KvcsIoResults results(batch_size);
+        std::vector<size_t> pending;
+        for (size_t i = 0; i < batch_size; ++i) {
+            switch (batch[i]) {
+                case KvcsReadState::Copied:
+                    break;
+                case KvcsReadState::InvalidLength:
+                    results[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
+                    break;
+                case KvcsReadState::Submitted:
+                case KvcsReadState::CopyFailed:
+                    results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                    break;
+                case KvcsReadState::Pending:
+                    pending.push_back(i);
+                    break;
+            }
+        }
+        // The callback reports hits but not final per-key failures. Resolve
+        // pending keys in batches without exceeding one value's scratch space.
+        for (size_t begin = 0; begin < pending.size();) {
+            if (SteadyClockNs() >= deadline) {
+                SetBatchError(results, pending, begin, pending.size() - begin,
+                              KvcsReadTimeout(limited, 0));
+                break;
+            }
+            size_t end = begin, bytes = 0;
+            while (end < pending.size() &&
+                   requests[indices[pending[end]]].size <=
+                       config_.max_value_size - bytes)
+                bytes += requests[indices[pending[end++]]].size;
+            const size_t count = end - begin;
+            auto storage = std::make_unique_for_overwrite<char[]>(bytes);
+            std::vector<kvcs_ll_get_item_t> fallback_items(count);
+            std::vector<void*> buffers(count);
+            std::vector<size_t> capacities(count), lengths(count);
+            std::vector<int> statuses(count);
+            size_t offset = 0;
+            for (size_t j = 0; j < count; ++j) {
+                const size_t i = pending[begin + j];
+                const auto& request = requests[indices[i]];
+                fallback_items[j] = items[i];
+                buffers[j] = storage.get() + offset;
+                capacities[j] = request.size;
+                offset += capacities[j];
+            }
+            const int rc = SteadyClockNs() >= deadline
+                               ? -ETIMEDOUT
+                               : kvcs_ll_batch_get_into(
+                                     client_, fallback_items.data(),
+                                     static_cast<int>(count), buffers.data(),
+                                     capacities.data(), statuses.data(),
+                                     lengths.data(), deadline, &options_);
+            for (size_t j = 0; j < count; ++j) {
+                const size_t i = pending[begin + j];
+                const auto& request = requests[indices[i]];
+                if (rc < 0)
+                    results[i] = tl::unexpected(read_error(CallError(rc)));
+                else if (statuses[j] <= 0)
+                    results[i] = tl::unexpected(
+                        statuses[j] == 0 ? ErrorCode::OBJECT_NOT_FOUND
+                                         : read_error(ItemError(statuses[j])));
+                else if (lengths[j] != request.size)
+                    results[i] = tl::unexpected(ErrorCode::FILE_READ_FAIL);
+                else if (!request.scatter) {
+                    std::memcpy(request.slices.front().ptr, buffers[j],
+                                request.size);
+                } else {
+                    lease.copy.pinned_source_ = false;
+                    const bool submitted =
+                        lease.copy.Copy(request, buffers[j]);
+                    const bool finished = lease.copy.Finish();
+                    if (!submitted || !finished)
+                        results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                }
+            }
+            begin = end;
+        }
+        VLOG(1) << "KVCS IOV batch keys=" << batch_size
+                << " registered_source_hits=" << batch.PinnedCopies()
+                << " pending_fallback=" << pending.size();
+        return results;
+    }
+
     template <typename Request>
     bool Valid(const Request& request) const {
         if (!IsKvcsKeyStringSafe(request.logical_key, config_.max_key_size) ||
@@ -496,7 +714,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             return false;
         uint64_t size = 0;
         for (const auto& slice : request.slices) {
-            if (!slice.ptr || !slice.size || slice.size > request.size - size)
+            if (!slice.ptr || !slice.size || slice.size > request.size - size ||
+                slice.size >
+                    UINTPTR_MAX - reinterpret_cast<uintptr_t>(slice.ptr))
                 return false;
             size += slice.size;
         }
@@ -508,6 +728,15 @@ class KvcsLowLevelDriver final : public KvcsDriver {
     KvcsBatchWindow read_window_;
     KvcsBatchWindow write_window_;
     kvcs_ll_client_t* client_ = nullptr;
+    std::once_flag pin_once_;
+    KvcsIovRegistration registration_;
+    // Protects pool membership and busy flags, never CUDA or SDK calls.
+    std::mutex copies_mutex_;
+    struct CopySlot {
+        std::unique_ptr<KvcsScatterCopy> copy;
+        bool busy = false;
+    };
+    std::vector<CopySlot> copies_;
 };
 
 #endif  // MOONCAKE_HAVE_KVCS_SDK
@@ -518,7 +747,18 @@ tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
 #ifdef MOONCAKE_HAVE_KVCS_SDK
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
-    if (probe) config->probe_deadline_ns = DeadlineNs(1000);
+    if (probe) {
+        // Probe only reads/writes an 8-byte sentinel key under a 1s deadline;
+        // avoid allocating full-sized GET/SET SHM IOV worker pools.
+        config->max_value_size = 4096;
+        config->max_keys_per_batch = 1;
+        config->read_window = 1;
+        config->write_window = 1;
+        config->get_workers = 1;
+        config->set_workers = 1;
+        config->simple_workers = 1;
+        config->probe_deadline_ns = DeadlineNs(1000);
+    }
     return std::unique_ptr<KvcsDriver>(
         std::make_unique<KvcsLowLevelDriver>(*config, mountpoint_index));
 #else

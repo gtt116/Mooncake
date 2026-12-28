@@ -163,6 +163,7 @@ endif()
 add_store_test(nof_register_config_test nof_register_config_test.cpp)
 add_store_test(spdk_controller_config_test spdk_controller_config_test.cpp)
 add_store_test(client_integration_test client_integration_test.cpp)
+add_store_test(kvcs_mixed_read_test kvcs_mixed_read_test.cpp)
 add_test(NAME client_hca_affinity_test
          COMMAND client_integration_test
                  --gtest_filter=HcaAffinityTest.*:ReadAffinityTest.*)
@@ -348,6 +349,14 @@ add_store_test(distributed_storage_config_test
                distributed_storage_config_test.cpp)
 add_store_test(dfs_sync_client_test dfs_sync_client_test.cpp)
 add_test(
+  NAME kvcs_multibuffer_checksum_test
+  COMMAND
+    dfs_sync_client_test
+    "--gtest_filter=ParallelGet/KvcsMultiBufferGetTest.ChecksumControlsDirectReadAndDestinationWrites/*"
+)
+set_tests_properties(kvcs_multibuffer_checksum_test
+                     PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
+add_test(
   NAME dfs_read_checksum_test
   COMMAND
     dfs_sync_client_test
@@ -403,6 +412,39 @@ add_store_test(client_storage_backend_test client_storage_backend_test.cpp)
 add_store_test(object_storage_adapter_test object_storage_adapter_test.cpp)
 add_store_test(kvcs_object_storage_adapter_test
                kvcs_object_storage_adapter_test.cpp)
+add_store_test(kvcs_scatter_test kvcs_scatter_test.cpp)
+if(MOONCAKE_KVCS_SDK_FOUND)
+  add_executable(
+    kvcs_capi_scatter_test
+    kvcs_capi_scatter_test.cpp ../src/thread_pool.cpp ../src/types.cpp
+    ../src/storage/distributed/kvcs/kvcs_capi_driver.cpp)
+  target_compile_definitions(kvcs_capi_scatter_test
+                             PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
+  target_include_directories(kvcs_capi_scatter_test PRIVATE ../include)
+  if(USE_CUDA)
+    target_sources(
+      kvcs_capi_scatter_test
+      PRIVATE ../src/storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+              ../src/storage/distributed/kvcs/kvcs_efc_target.cpp)
+    target_link_libraries(kvcs_capi_scatter_test PRIVATE CUDA::cudart
+                                                         CUDA::cuda_driver)
+  endif()
+  if(USE_CUDA AND MOONCAKE_HAVE_KVCS_IOV_REGIONS)
+    target_compile_definitions(kvcs_capi_scatter_test
+                               PRIVATE MOONCAKE_HAVE_KVCS_IOV_REGIONS=1)
+  endif()
+  target_link_libraries(
+    kvcs_capi_scatter_test
+    PRIVATE mooncake_common
+            cachelib_memory_allocator
+            PkgConfig::KVCS
+            yalantinglibs::yalantinglibs
+            glog::glog
+            gtest
+            gtest_main
+            pthread)
+  add_test(NAME kvcs_capi_scatter_test COMMAND kvcs_capi_scatter_test)
+endif()
 if(NOT MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_NO_SDK=1)
