@@ -581,7 +581,8 @@ target_link_libraries(
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(mooncake_store_shared_objects
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
-  target_link_libraries(mooncake_store_shared_objects PRIVATE PkgConfig::KVCS)
+  target_link_libraries(mooncake_store_shared_objects
+                        PRIVATE PkgConfig::KVCS ${CMAKE_DL_LIBS})
   if(USE_CUDA AND MOONCAKE_HAVE_KVCS_IOV_REGIONS)
     target_compile_definitions(mooncake_store_shared_objects
                                PRIVATE MOONCAKE_HAVE_KVCS_IOV_REGIONS=1)

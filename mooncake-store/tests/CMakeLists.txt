@@ -442,7 +442,8 @@ if(MOONCAKE_KVCS_SDK_FOUND)
             glog::glog
             gtest
             gtest_main
-            pthread)
+            pthread
+            ${CMAKE_DL_LIBS})
   add_test(NAME kvcs_capi_scatter_test COMMAND kvcs_capi_scatter_test)
 endif()
 if(NOT MOONCAKE_KVCS_SDK_FOUND)

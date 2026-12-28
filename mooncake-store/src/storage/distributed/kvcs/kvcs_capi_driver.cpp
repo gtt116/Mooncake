@@ -4,14 +4,17 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <dlfcn.h>
 #include <glog/logging.h>
 
 #include "environ.h"
@@ -30,6 +33,71 @@
 namespace mooncake {
 namespace {
 #ifdef MOONCAKE_HAVE_KVCS_SDK
+
+#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
+using KvcsIovRegion = kvcs_iov_region_t;
+using KvcsWorkerType = kvcs_worker_type_t;
+constexpr KvcsWorkerType kKvcsWorkerGet = KVCS_WORKER_GET;
+static_assert(std::is_same_v<KvcsWorkerType, int32_t>,
+              "kvcs_worker_type_t ABI changed");
+static_assert(KVCS_WORKER_GET == 0, "KVCS_WORKER_GET enum value changed");
+#else
+// ABI-compatible fallback so wheels built against libkvcs 0.6.0 headers can
+// dynamically resolve kvcs_ll_get_iov_regions() when running with libkvcs
+// 1.0.5+ at runtime.
+struct KvcsIovRegion {
+    void* base;
+    size_t size;
+};
+using KvcsWorkerType = int32_t;
+constexpr KvcsWorkerType kKvcsWorkerGet = 0;
+#endif
+
+using KvcsGetIovRegionsFn = int (*)(kvcs_ll_client_t*, KvcsWorkerType,
+                                    const KvcsIovRegion**, size_t*);
+
+// Resolve kvcs_ll_get_iov_regions() strictly from the same loaded object that
+// provides kvcs_ll_create(). Using dlopen(dli_fname, RTLD_NOLOAD) works even
+// when libkvcs.so is loaded in a Python extension's RTLD_LOCAL scope, while
+// avoiding cross-wiring a mock/test kvcs_ll_create() with a real libkvcs.so.
+KvcsGetIovRegionsFn ResolveGetIovRegionsFn() {
+    Dl_info create_info{};
+    const bool has_create_info =
+        dladdr(reinterpret_cast<const void*>(&kvcs_ll_create), &create_info) !=
+            0 &&
+        create_info.dli_fbase != nullptr;
+
+    auto same_object = [&](const void* sym) {
+        if (!sym) return false;
+        if (!has_create_info) return true;
+        Dl_info sym_info{};
+        return dladdr(sym, &sym_info) != 0 &&
+               sym_info.dli_fbase == create_info.dli_fbase;
+    };
+
+#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
+    if (kvcs_ll_get_iov_regions &&
+        same_object(reinterpret_cast<const void*>(kvcs_ll_get_iov_regions))) {
+        return kvcs_ll_get_iov_regions;
+    }
+#endif
+
+    auto lookup_in = [&](const char* path) -> KvcsGetIovRegionsFn {
+        void* handle =
+            dlopen(path, path ? (RTLD_LAZY | RTLD_NOLOAD) : RTLD_LAZY);
+        if (!handle) return nullptr;
+        void* sym = dlsym(handle, "kvcs_ll_get_iov_regions");
+        dlclose(handle);
+        if (!same_object(sym)) return nullptr;
+        return reinterpret_cast<KvcsGetIovRegionsFn>(sym);
+    };
+
+    if (has_create_info && create_info.dli_fname &&
+        create_info.dli_fname[0] != '\0') {
+        if (auto fn = lookup_in(create_info.dli_fname)) return fn;
+    }
+    return lookup_in(nullptr);
+}
 
 constexpr int kMaxWindow = 256;
 
@@ -533,12 +601,11 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             if (!Environ::ReadOr(
                     KvcsEnvironmentVariables::MOONCAKE_KVCS_PIN_GET_IOV, true))
                 return;
-#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
-            if (kvcs_ll_get_iov_regions) {
-                const kvcs_iov_region_t* regions = nullptr;
+            if (const auto get_iov_regions = ResolveGetIovRegionsFn()) {
+                const KvcsIovRegion* regions = nullptr;
                 size_t count = 0;
-                const int rc = kvcs_ll_get_iov_regions(client_, KVCS_WORKER_GET,
-                                                       &regions, &count);
+                const int rc = get_iov_regions(client_, kKvcsWorkerGet,
+                                               &regions, &count);
                 if (rc == 0 && regions && count) {
                     std::vector<Slice> mappings;
                     mappings.reserve(count);
@@ -556,7 +623,6 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                 }
                 LOG(WARNING) << "KVCS GET IOV query failed or empty, rc=" << rc;
             }
-#endif
             LOG(INFO) << "KVCS GET IOV registration unavailable; using "
                          "pageable copies";
         });
