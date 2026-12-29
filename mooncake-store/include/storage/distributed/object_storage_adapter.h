@@ -100,6 +100,13 @@ class ObjectStorageAdapter {
     virtual tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) = 0;
 
+    // Optional size-verified existence check. Adapters that cannot check size
+    // fall back to Exists(logical_key).
+    virtual tl::expected<bool, ErrorCode> Exists(
+        const std::string& logical_key, size_t /*expected_size*/) {
+        return Exists(logical_key);
+    }
+
     virtual tl::expected<void, ErrorCode> Delete(
         const std::string& logical_key) = 0;
 

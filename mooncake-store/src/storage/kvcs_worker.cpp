@@ -93,7 +93,9 @@ int64_t KvcsWorker::GetDeadlineNs(
 void KvcsWorker::Record(ErrorCode status) {
     if (status == ErrorCode::OBJECT_NOT_FOUND ||
         status == ErrorCode::DFS_QUOTA_EXCEEDED ||
-        status == ErrorCode::INVALID_PARAMS)
+        status == ErrorCode::INVALID_PARAMS ||
+        status == ErrorCode::DFS_PARTIAL_WRITE ||
+        status == ErrorCode::REPLICA_IS_NOT_READY)
         return;
     std::lock_guard lock(mutex_);
     ++pending_.calls;
@@ -207,7 +209,7 @@ void KvcsWorker::Execute(const std::vector<KvcsTask>& tasks,
             deletes.push_back(task.key);
             delete_ids.push_back(i);
         } else if (task.action == KvcsAction::Recover) {
-            auto exists = backend.IsExist(task.key);
+            auto exists = backend.IsExist(task.key, task.size);
             out[i].status =
                 exists ? (*exists ? ErrorCode::OK : ErrorCode::OBJECT_NOT_FOUND)
                        : exists.error();

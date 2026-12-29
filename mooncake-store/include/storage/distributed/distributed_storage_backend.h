@@ -102,6 +102,8 @@ class DistributedStorageBackend : public StorageBackendInterface {
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
     tl::expected<bool, ErrorCode> IsExist(const std::string& key) override;
+    tl::expected<bool, ErrorCode> IsExist(const std::string& key,
+                                          size_t expected_size);
 
     tl::expected<bool, ErrorCode> IsEnableOffloading() override;
 

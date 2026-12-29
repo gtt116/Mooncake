@@ -187,15 +187,17 @@ if(PkgConfig_FOUND)
 endif()
 if(TARGET PkgConfig::KVCS)
   set(MOONCAKE_KVCS_SDK_FOUND ON)
+  include(CheckCXXSymbolExists)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES PkgConfig::KVCS)
+  check_cxx_symbol_exists(kvcs_ll_batch_size "kvcs_capi.h"
+                          MOONCAKE_HAVE_KVCS_BATCH_SIZE)
   if(USE_CUDA)
-    include(CheckCXXSymbolExists)
-    include(CMakePushCheckState)
-    cmake_push_check_state(RESET)
-    set(CMAKE_REQUIRED_LIBRARIES PkgConfig::KVCS)
     check_cxx_symbol_exists(kvcs_ll_get_iov_regions "kvcs_capi.h"
                             MOONCAKE_HAVE_KVCS_IOV_REGIONS)
-    cmake_pop_check_state()
   endif()
+  cmake_pop_check_state()
   message(STATUS "KVCS SDK 0.6.0+ found: low-level adapter enabled")
 else()
   message(
@@ -583,6 +585,10 @@ if(MOONCAKE_KVCS_SDK_FOUND)
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)
   target_link_libraries(mooncake_store_shared_objects
                         PRIVATE PkgConfig::KVCS ${CMAKE_DL_LIBS})
+  if(MOONCAKE_HAVE_KVCS_BATCH_SIZE)
+    target_compile_definitions(mooncake_store_shared_objects
+                               PRIVATE MOONCAKE_HAVE_KVCS_BATCH_SIZE=1)
+  endif()
   if(USE_CUDA AND MOONCAKE_HAVE_KVCS_IOV_REGIONS)
     target_compile_definitions(mooncake_store_shared_objects
                                PRIVATE MOONCAKE_HAVE_KVCS_IOV_REGIONS=1)

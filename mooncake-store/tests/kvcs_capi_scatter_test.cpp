@@ -24,6 +24,11 @@ namespace {
 struct FakeSdk {
     char region[4] = {'d', 'a', 't', 'a'};
     int queries = 0, pins = 0, unpins = 0, destroyed = 0, copies = 0;
+    int batch_size_calls = 0;
+    int batch_query_calls = 0;
+    int batch_size_rc = 0;
+    int batch_size_override_status = 0;
+    bool use_batch_size_override = false;
     int fallbacks = 0;
     int fallback_error = 0;
     bool expire_after_fallback = false;
@@ -275,19 +280,84 @@ int kvcs_ll_batch_get_into(kvcs_ll_client_t*, const kvcs_ll_get_item_t* items,
     }
     return 0;
 }
-int kvcs_ll_batch_put(kvcs_ll_client_t*, const kvcs_ll_put_item_t*, int,
-                      kvcs_put_result_t*, int, int64_t,
+int kvcs_ll_batch_put(kvcs_ll_client_t*, const kvcs_ll_put_item_t* items, int n,
+                      kvcs_put_result_t* results_out, int, int64_t,
                       const kvcs_ll_batch_opts_t*) {
+    if (n > 0 && std::string(items[0].key) == "evict-again") {
+        for (int i = 0; i < n; ++i) {
+            results_out[i] = {};
+            results_out[i].status = -EAGAIN;
+        }
+        return 0;
+    }
     return -KVCS_UNAVAILABLE;
 }
 int kvcs_ll_batch_delete(kvcs_ll_client_t*, const char* const*, int, int*, int,
                          int64_t, const kvcs_ll_batch_opts_t*) {
     return -KVCS_UNAVAILABLE;
 }
-int kvcs_ll_batch_query(kvcs_ll_client_t*, const char* const*, int,
-                        kvcs_query_result_t*, int, int64_t,
+#ifdef MOONCAKE_HAVE_KVCS_BATCH_SIZE
+int kvcs_ll_batch_size(kvcs_ll_client_t*, const char* const* keys, int n,
+                       kvcs_size_result_t* results_out, int, int64_t,
+                       const kvcs_ll_batch_opts_t*) {
+    ++sdk.batch_size_calls;
+    if (sdk.batch_size_rc != 0) return sdk.batch_size_rc;
+    for (int i = 0; i < n; ++i) {
+        if (sdk.use_batch_size_override) {
+            results_out[i] = {sdk.batch_size_override_status, 0};
+            continue;
+        }
+        const std::string key(keys[i]);
+        if (key == "exact") {
+            results_out[i] = {0, 4};
+        } else if (key == "short") {
+            results_out[i] = {0, 3};
+        } else if (key == "over") {
+            results_out[i] = {0, 5};
+        } else if (key == "zero") {
+            results_out[i] = {0, 0};
+        } else if (key == "negative") {
+            results_out[i] = {0, -1};
+        } else if (key == "badmsg") {
+            results_out[i] = {-EBADMSG, 0};
+        } else if (key == "einval") {
+            results_out[i] = {-EINVAL, 0};
+        } else if (key == "unsupported") {
+            results_out[i] = {-ENOTSUP, 0};
+        } else if (key == "missing") {
+            results_out[i] = {-ENOENT, 0};
+        } else if (key == "again") {
+            results_out[i] = {-EAGAIN, 0};
+        } else if (key == "timeout") {
+            results_out[i] = {-ETIMEDOUT, 0};
+        } else {
+            results_out[i] = {-ENOENT, 0};
+        }
+    }
+    return 0;
+}
+#endif
+int kvcs_ll_batch_query(kvcs_ll_client_t*, const char* const* keys, int n,
+                        kvcs_query_result_t* results_out, int, int64_t,
                         const kvcs_ll_batch_opts_t*) {
-    return -KVCS_UNAVAILABLE;
+    ++sdk.batch_query_calls;
+    for (int i = 0; i < n; ++i) {
+        std::memset(&results_out[i], 0, sizeof(results_out[i]));
+        const std::string key(keys[i]);
+        if (key == "exact") {
+            std::strncpy(results_out[i].status, "ok",
+                         sizeof(results_out[i].status) - 1);
+            results_out[i].total_size = 4;
+        } else if (key == "short" || key == "badmsg" || key == "unsupported") {
+            std::strncpy(results_out[i].status, "ok",
+                         sizeof(results_out[i].status) - 1);
+            results_out[i].total_size = 0;
+        } else {
+            std::strncpy(results_out[i].status, "not_found",
+                         sizeof(results_out[i].status) - 1);
+        }
+    }
+    return n;
 }
 void kvcs_query_result_free(kvcs_query_result_t*, int) {}
 int kvcs_ll_mp_stat(kvcs_ll_client_t*, kvcs_mountpoint_stat_t*, int, int*,
@@ -705,6 +775,123 @@ TEST_F(KvcsCapiScatterTest, PinFailureFallsBackAndUnpinFailureRetainsClient) {
         EXPECT_EQ(sdk.pins, 1);
         EXPECT_EQ(sdk.unpins, fail_pin ? 0 : 1);
         EXPECT_EQ(sdk.destroyed, fail_pin ? 1 : 0);
+    }
+}
+#endif
+
+#ifdef MOONCAKE_HAVE_KVCS_BATCH_SIZE
+TEST_F(KvcsCapiScatterTest, BatchQueryUsesBatchSizeForLengthValidation) {
+    auto driver = CreateKvcsLowLevelDriver(0);
+    ASSERT_TRUE(driver);
+    ASSERT_TRUE((*driver)->Init());
+
+    const std::vector<KvcsIoRequest> sized_keys{
+        {"exact", {}, 4},   {"short", {}, 4},   {"over", {}, 4},
+        {"zero", {}, 4},    {"negative", {}, 4}, {"badmsg", {}, 4},
+        {"einval", {}, 4},  {"missing", {}, 4}, {"again", {}, 4},
+        {"timeout", {}, 4},
+    };
+    const auto res = (*driver)->BatchQuery(sized_keys);
+    ASSERT_EQ(res.size(), sized_keys.size());
+    EXPECT_TRUE(res[0]);
+    EXPECT_EQ(res[1].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(res[2].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(res[3].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(res[4].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(res[5].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(res[6].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(res[7].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(res[8].error(), ErrorCode::REPLICA_IS_NOT_READY);
+    EXPECT_EQ(res[9].error(), ErrorCode::RPC_TIMEOUT);
+
+    // Per-key -EAGAIN from BatchPut (e.g., truncated-object eviction) also maps
+    // to REPLICA_IS_NOT_READY so it does not trip the circuit breaker.
+    char payload[4] = {'a', 'b', 'c', 'd'};
+    const KvcsIoRequest put_again{"evict-again", {{payload, sizeof(payload)}},
+                                  sizeof(payload)};
+    const auto put_res = (*driver)->BatchPut({&put_again, 1});
+    ASSERT_EQ(put_res.size(), 1u);
+    ASSERT_FALSE(put_res[0]);
+    EXPECT_EQ(put_res[0].error(), ErrorCode::REPLICA_IS_NOT_READY);
+    EXPECT_EQ(sdk.batch_size_calls, 2);  // max_keys_per_batch=8 -> 8 + 2
+    EXPECT_EQ(sdk.batch_query_calls, 0);
+
+    // Exists-style probe (expected size == 0): positive size succeeds,
+    // zero size is absent, negative size or EBADMSG reports DFS_PARTIAL_WRITE,
+    // and ordinary EINVAL stays INVALID_PARAMS.
+    const std::vector<KvcsIoRequest> exists_keys{
+        {"exact", {}, 0},   {"zero", {}, 0}, {"negative", {}, 0},
+        {"badmsg", {}, 0},  {"einval", {}, 0}};
+    const auto exists_res = (*driver)->BatchQuery(exists_keys);
+    ASSERT_EQ(exists_res.size(), exists_keys.size());
+    EXPECT_TRUE(exists_res[0]);
+    EXPECT_EQ(exists_res[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(exists_res[2].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(exists_res[3].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(exists_res[4].error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(KvcsCapiScatterTest,
+       BatchQueryMixedItemUnsupportedPreservesDefinitiveSizeResults) {
+    auto driver = CreateKvcsLowLevelDriver(0);
+    ASSERT_TRUE(driver);
+    ASSERT_TRUE((*driver)->Init());
+
+    // Legacy query returns ok/total_size=0 for short, badmsg, and unsupported.
+    // Mixed item-level -ENOTSUP must only fall back the unsupported key and
+    // must not clobber definitive short/badmsg results or disable batch_size.
+    const std::vector<KvcsIoRequest> mixed{{"short", {}, 4},
+                                           {"badmsg", {}, 4},
+                                           {"unsupported", {}, 4},
+                                           {"missing", {}, 4}};
+    const auto first = (*driver)->BatchQuery(mixed);
+    ASSERT_EQ(first.size(), 4u);
+    EXPECT_EQ(first[0].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(first[1].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_TRUE(first[2]);
+    EXPECT_EQ(first[3].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(sdk.batch_size_calls, 1);
+    EXPECT_EQ(sdk.batch_query_calls, 1);
+
+    const std::vector<KvcsIoRequest> follow_up{{"short", {}, 4}};
+    const auto second = (*driver)->BatchQuery(follow_up);
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_EQ(second[0].error(), ErrorCode::DFS_PARTIAL_WRITE);
+    EXPECT_EQ(sdk.batch_size_calls, 2);
+    EXPECT_EQ(sdk.batch_query_calls, 1);
+}
+
+TEST_F(KvcsCapiScatterTest, BatchQueryFallsBackToLegacyQueryWhenSizeUnsupported) {
+    for (bool call_level : {false, true}) {
+        for (int unsupported_err : {-ENOSYS, -ENOTSUP}) {
+            sdk = FakeSdk{};
+            if (call_level) {
+                sdk.batch_size_rc = unsupported_err;
+            } else {
+                sdk.use_batch_size_override = true;
+                sdk.batch_size_override_status = unsupported_err;
+            }
+            auto driver = CreateKvcsLowLevelDriver(0);
+            ASSERT_TRUE(driver);
+            ASSERT_TRUE((*driver)->Init());
+
+            const std::vector<KvcsIoRequest> keys{{"exact", {}, 4},
+                                                  {"missing", {}, 4}};
+            const auto first = (*driver)->BatchQuery(keys);
+            ASSERT_EQ(first.size(), 2u);
+            EXPECT_TRUE(first[0]);
+            EXPECT_EQ(first[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+            EXPECT_EQ(sdk.batch_size_calls, 1);
+            EXPECT_EQ(sdk.batch_query_calls, 1);
+
+            // Subsequent calls stay on kvcs_ll_batch_query without retrying.
+            const auto second = (*driver)->BatchQuery(keys);
+            ASSERT_EQ(second.size(), 2u);
+            EXPECT_TRUE(second[0]);
+            EXPECT_EQ(second[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+            EXPECT_EQ(sdk.batch_size_calls, 1);
+            EXPECT_EQ(sdk.batch_query_calls, 2);
+        }
     }
 }
 #endif

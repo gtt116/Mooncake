@@ -429,6 +429,10 @@ if(MOONCAKE_KVCS_SDK_FOUND)
     target_link_libraries(kvcs_capi_scatter_test PRIVATE CUDA::cudart
                                                          CUDA::cuda_driver)
   endif()
+  if(MOONCAKE_HAVE_KVCS_BATCH_SIZE)
+    target_compile_definitions(kvcs_capi_scatter_test
+                               PRIVATE MOONCAKE_HAVE_KVCS_BATCH_SIZE=1)
+  endif()
   if(USE_CUDA AND MOONCAKE_HAVE_KVCS_IOV_REGIONS)
     target_compile_definitions(kvcs_capi_scatter_test
                                PRIVATE MOONCAKE_HAVE_KVCS_IOV_REGIONS=1)

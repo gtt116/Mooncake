@@ -1,9 +1,11 @@
 #include "storage/distributed/kvcs/kvcs_capi_driver.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -27,6 +29,9 @@
 #include <kvcs_capi.h>
 #ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
 #pragma weak kvcs_ll_get_iov_regions
+#endif
+#ifdef MOONCAKE_HAVE_KVCS_BATCH_SIZE
+#pragma weak kvcs_ll_batch_size
 #endif
 #endif
 
@@ -56,11 +61,30 @@ constexpr KvcsWorkerType kKvcsWorkerGet = 0;
 using KvcsGetIovRegionsFn = int (*)(kvcs_ll_client_t*, KvcsWorkerType,
                                     const KvcsIovRegion**, size_t*);
 
-// Resolve kvcs_ll_get_iov_regions() strictly from the same loaded object that
+#ifdef MOONCAKE_HAVE_KVCS_BATCH_SIZE
+using KvcsSizeResult = kvcs_size_result_t;
+static_assert(sizeof(KvcsSizeResult) == 16, "kvcs_size_result_t ABI changed");
+static_assert(offsetof(KvcsSizeResult, status) == 0 &&
+                  offsetof(KvcsSizeResult, size) == 8,
+              "kvcs_size_result_t layout changed");
+#else
+// ABI-compatible fallback so wheels built against libkvcs 0.6.0 headers can
+// dynamically resolve kvcs_ll_batch_size() when running with libkvcs 1.0.5+.
+struct KvcsSizeResult {
+    int status;
+    int64_t size;
+};
+#endif
+
+using KvcsBatchSizeFn = int (*)(kvcs_ll_client_t*, const char* const*, int,
+                                KvcsSizeResult*, int, int64_t,
+                                const kvcs_ll_batch_opts_t*);
+
+// Resolve an optional SDK symbol strictly from the same loaded object that
 // provides kvcs_ll_create(). Using dlopen(dli_fname, RTLD_NOLOAD) works even
 // when libkvcs.so is loaded in a Python extension's RTLD_LOCAL scope, while
 // avoiding cross-wiring a mock/test kvcs_ll_create() with a real libkvcs.so.
-KvcsGetIovRegionsFn ResolveGetIovRegionsFn() {
+void* ResolveKvcsSymbol(const char* symbol_name, const void* weak_symbol) {
     Dl_info create_info{};
     const bool has_create_info =
         dladdr(reinterpret_cast<const void*>(&kvcs_ll_create), &create_info) !=
@@ -75,28 +99,47 @@ KvcsGetIovRegionsFn ResolveGetIovRegionsFn() {
                sym_info.dli_fbase == create_info.dli_fbase;
     };
 
-#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
-    if (kvcs_ll_get_iov_regions &&
-        same_object(reinterpret_cast<const void*>(kvcs_ll_get_iov_regions))) {
-        return kvcs_ll_get_iov_regions;
+    if (weak_symbol && same_object(weak_symbol)) {
+        return const_cast<void*>(weak_symbol);
     }
-#endif
 
-    auto lookup_in = [&](const char* path) -> KvcsGetIovRegionsFn {
+    auto lookup_in = [&](const char* path) -> void* {
         void* handle =
             dlopen(path, path ? (RTLD_LAZY | RTLD_NOLOAD) : RTLD_LAZY);
         if (!handle) return nullptr;
-        void* sym = dlsym(handle, "kvcs_ll_get_iov_regions");
+        void* sym = dlsym(handle, symbol_name);
         dlclose(handle);
         if (!same_object(sym)) return nullptr;
-        return reinterpret_cast<KvcsGetIovRegionsFn>(sym);
+        return sym;
     };
 
     if (has_create_info && create_info.dli_fname &&
         create_info.dli_fname[0] != '\0') {
-        if (auto fn = lookup_in(create_info.dli_fname)) return fn;
+        if (void* sym = lookup_in(create_info.dli_fname)) return sym;
     }
     return lookup_in(nullptr);
+}
+
+KvcsGetIovRegionsFn ResolveGetIovRegionsFn() {
+    const void* weak_sym = nullptr;
+#ifdef MOONCAKE_HAVE_KVCS_IOV_REGIONS
+    weak_sym = reinterpret_cast<const void*>(kvcs_ll_get_iov_regions);
+#endif
+    return reinterpret_cast<KvcsGetIovRegionsFn>(
+        ResolveKvcsSymbol("kvcs_ll_get_iov_regions", weak_sym));
+}
+
+KvcsBatchSizeFn ResolveBatchSizeFn() {
+    const void* weak_sym = nullptr;
+#ifdef MOONCAKE_HAVE_KVCS_BATCH_SIZE
+    weak_sym = reinterpret_cast<const void*>(kvcs_ll_batch_size);
+#endif
+    return reinterpret_cast<KvcsBatchSizeFn>(
+        ResolveKvcsSymbol("kvcs_ll_batch_size", weak_sym));
+}
+
+bool IsBatchSizeUnsupported(int status) {
+    return status == -ENOSYS || status == -ENOTSUP || status == -EOPNOTSUPP;
 }
 
 constexpr int kMaxWindow = 256;
@@ -197,7 +240,6 @@ ErrorCode ItemError(int status) {
         case ENOMEM:
             return ErrorCode::NO_AVAILABLE_HANDLE;
         case EIO:
-        case EAGAIN:
         case ECONNRESET:
         case ECONNREFUSED:
         case EHOSTUNREACH:
@@ -205,6 +247,12 @@ ErrorCode ItemError(int status) {
         case ENODEV:
         case KVCS_INVALID_MOUNT_POINT:
             return ErrorCode::DFS_SERVICE_UNAVAILABLE;
+        case EAGAIN:
+            // Per-key transient busy/deleting state (e.g., truncated-object
+            // eviction accepted by EFC): fail the write without publishing
+            // metadata, but do not count as a node-level availability failure
+            // in the circuit breaker.
+            return ErrorCode::REPLICA_IS_NOT_READY;
         case ETIMEDOUT:
             return ErrorCode::RPC_TIMEOUT;
         case EINVAL:
@@ -303,6 +351,9 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             return tl::make_unexpected(
                 errno == EINVAL ? ErrorCode::INVALID_PARAMS
                                 : ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        batch_size_fn_ = ResolveBatchSizeFn();
+        size_probe_supported_.store(batch_size_fn_ != nullptr,
+                                    std::memory_order_release);
         if (!config_.probe_deadline_ns) {
             LOG(INFO) << "KVCS read_window=" << config_.read_window
                       << " write_window=" << config_.write_window
@@ -371,38 +422,111 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             const int count =
                 static_cast<int>(std::min(limit, indices.size() - begin));
             std::vector<const char*> names(count);
-            std::vector<kvcs_query_result_t> native(count);
             for (int i = 0; i < count; ++i)
                 names[i] = keys[indices[begin + i]].logical_key.c_str();
-            const int rc = kvcs_ll_batch_query(
-                client_, names.data(), count, native.data(), count,
-                (config_.probe_deadline_ns
-                     ? config_.probe_deadline_ns
-                     : DeadlineNs(config_.operation_timeout_ms)),
-                &options_);
-            if (rc != count) {
-                auto error = rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
-                SetBatchError(results, indices, begin, count, error);
+            const auto deadline = (config_.probe_deadline_ns
+                                       ? config_.probe_deadline_ns
+                                       : DeadlineNs(config_.operation_timeout_ms));
+
+            std::vector<size_t> legacy_indices;
+            if (batch_size_fn_ &&
+                size_probe_supported_.load(std::memory_order_acquire)) {
+                std::vector<KvcsSizeResult> sizes(count);
+                const int rc =
+                    batch_size_fn_(client_, names.data(), count, sizes.data(),
+                                   count, deadline, &options_);
+                if (IsBatchSizeUnsupported(rc)) {
+                    if (size_probe_supported_.exchange(
+                            false, std::memory_order_acq_rel)) {
+                        LOG(INFO) << "KVCS kvcs_ll_batch_size is unsupported "
+                                     "by the active EFC/backend; falling back "
+                                     "to kvcs_ll_batch_query";
+                    }
+                    legacy_indices.assign(indices.begin() + begin,
+                                          indices.begin() + begin + count);
+                } else if (rc != 0) {
+                    auto error =
+                        rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
+                    SetBatchError(results, indices, begin, count, error);
+                    continue;
+                } else {
+                    for (int i = 0; i < count; ++i) {
+                        const auto& item = sizes[i];
+                        const size_t idx = indices[begin + i];
+                        if (IsBatchSizeUnsupported(item.status)) {
+                            legacy_indices.push_back(idx);
+                            continue;
+                        }
+                        const auto expected = keys[idx].size;
+                        if (item.status == 0) {
+                            if (item.size < 0) {
+                                results[idx] = tl::unexpected(
+                                    ErrorCode::DFS_PARTIAL_WRITE);
+                            } else if (expected == 0) {
+                                if (item.size == 0) {
+                                    results[idx] = tl::make_unexpected(
+                                        ErrorCode::OBJECT_NOT_FOUND);
+                                }
+                            } else if (static_cast<uint64_t>(item.size) !=
+                                       expected) {
+                                results[idx] = tl::unexpected(
+                                    ErrorCode::DFS_PARTIAL_WRITE);
+                            }
+                        } else if (item.status == -EBADMSG) {
+                            results[idx] =
+                                tl::unexpected(ErrorCode::DFS_PARTIAL_WRITE);
+                        } else {
+                            results[idx] =
+                                tl::make_unexpected(ItemError(item.status));
+                        }
+                    }
+                    if (legacy_indices.size() == static_cast<size_t>(count) &&
+                        size_probe_supported_.exchange(
+                            false, std::memory_order_acq_rel)) {
+                        LOG(INFO) << "KVCS kvcs_ll_batch_size is unsupported "
+                                     "by the active EFC/backend; falling back "
+                                     "to kvcs_ll_batch_query";
+                    }
+                    if (legacy_indices.empty()) continue;
+                }
             } else {
-                for (int i = 0; i < count; ++i) {
+                legacy_indices.assign(indices.begin() + begin,
+                                      indices.begin() + begin + count);
+            }
+
+            const int legacy_count = static_cast<int>(legacy_indices.size());
+            std::vector<const char*> legacy_names(legacy_count);
+            for (int i = 0; i < legacy_count; ++i)
+                legacy_names[i] = keys[legacy_indices[i]].logical_key.c_str();
+            std::vector<kvcs_query_result_t> native(legacy_count);
+            const int rc = kvcs_ll_batch_query(
+                client_, legacy_names.data(), legacy_count, native.data(),
+                legacy_count, deadline, &options_);
+            if (rc != legacy_count) {
+                auto error = rc < 0 ? CallError(rc) : ErrorCode::INTERNAL_ERROR;
+                SetBatchError(results, legacy_indices, 0, legacy_indices.size(),
+                              error);
+            } else {
+                for (int i = 0; i < legacy_count; ++i) {
                     const auto& item = native[i];
+                    const size_t idx = legacy_indices[i];
                     const std::string_view status(
                         item.status, strnlen(item.status, sizeof(item.status)));
-                    const auto expected = keys[indices[begin + i]].size;
+                    const auto expected = keys[idx].size;
                     if (status == "ok" &&
                         (item.total_size < 0 ||
                          (expected && item.total_size > 0 &&
                           static_cast<uint64_t>(item.total_size) != expected)))
-                        results[indices[begin + i]] =
-                            tl::unexpected(ErrorCode::INVALID_PARAMS);
+                        results[idx] =
+                            tl::unexpected(ErrorCode::DFS_PARTIAL_WRITE);
                     else if (status != "ok")
-                        results[indices[begin + i]] = tl::make_unexpected(
+                        results[idx] = tl::make_unexpected(
                             status == "not_found"
                                 ? ErrorCode::OBJECT_NOT_FOUND
                                 : ErrorCode::DFS_SERVICE_UNAVAILABLE);
                 }
             }
-            kvcs_query_result_free(native.data(), count);
+            kvcs_query_result_free(native.data(), legacy_count);
         }
         return results;
     }
@@ -802,6 +926,8 @@ class KvcsLowLevelDriver final : public KvcsDriver {
     KvcsBatchWindow read_window_;
     KvcsBatchWindow write_window_;
     kvcs_ll_client_t* client_ = nullptr;
+    KvcsBatchSizeFn batch_size_fn_ = nullptr;
+    std::atomic<bool> size_probe_supported_{false};
     std::once_flag pin_once_;
     KvcsIovRegistration registration_;
     // Protects pool membership and busy flags, never CUDA or SDK calls.

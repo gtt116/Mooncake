@@ -1751,6 +1751,92 @@ TEST_F(MasterServiceHATest, KvcsRestoreMissWaitsForOriginalMemory) {
     EXPECT_EQ(write.address, kDefaultSegmentBase);
 }
 
+TEST_F(MasterServiceHATest, KvcsRestoreConflictWriteDoesNotQueueDelete) {
+    auto run_case = [&](ErrorCode write_error, bool write_may_have_written,
+                        bool expect_delete) {
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_enable_ha(true)
+                                  .set_enable_oplog(true)
+                                  .set_cluster_id("kvcs-recover-conflict")
+                                  .set_oplog_batch_max_entries(2)
+                                  .build());
+        MasterServiceTestPeer peer(service);
+        peer.ConfigureKvcsCapacityForTesting(nullptr, false, 0.9, 0.7);
+        ASSERT_EQ(ErrorCode::OK,
+                  peer.SetBatchOpLogBackendForTesting(
+                      std::make_shared<FakeBatchHaKvBackend>()));
+        auto pending = MakeStandbyObject("pending", "src");
+        auto& src = pending.metadata.replicas.front();
+        src.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+            kDefaultSegmentBase;
+        pending.metadata.kvcs = KvcsState{KvcsAction::Write, 42, src.id,
+                                          pending.metadata.size, UINT64_MAX};
+        ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+            {pending}, 0, {MakeStandbyMemorySegment("src")}));
+        auto owner = generate_uuid();
+        ASSERT_TRUE(service.ReMountSegment({MakeSegment("src")}, owner));
+        KvcsExchange poll;
+        poll.credit = 4096;
+        auto exchange = [&] { return service.ExchangeKvcsTasks(owner, poll); };
+
+        // Step 1: Recover gets DFS_PARTIAL_WRITE -> transitions to Write.
+        auto reply = exchange();
+        ASSERT_TRUE(reply && reply->tasks.size() == 1u);
+        const auto recover = reply->tasks.front();
+        ASSERT_EQ(recover.action, KvcsAction::Recover);
+        poll.completed = {{recover.key, recover.fence,
+                           ErrorCode::DFS_PARTIAL_WRITE, recover.source,
+                           recover.target, false}};
+        reply = exchange();
+        poll.completed.clear();
+        ASSERT_TRUE(reply && reply->tasks.size() == 1u);
+        auto write = reply->tasks.front();
+        ASSERT_EQ(write.action, KvcsAction::Write);
+
+        // Step 2: Write completes with write_error (exhausting retries if
+        // retryable).
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            poll.completed = {{write.key, write.fence, write_error,
+                               write.source, write.target,
+                               write_may_have_written}};
+            reply = exchange();
+            poll.completed.clear();
+            ASSERT_TRUE(reply);
+            if (!reply->tasks.empty()) {
+                if (reply->tasks.front().action == KvcsAction::Delete) break;
+                write = reply->tasks.front();
+                continue;
+            }
+            if (write_error == ErrorCode::INVALID_PARAMS) break;
+            auto end =
+                std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (reply && reply->tasks.empty() &&
+                   std::chrono::steady_clock::now() < end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                reply = exchange();
+            }
+            if (!reply || reply->tasks.empty()) break;
+            if (reply->tasks.front().action == KvcsAction::Delete) break;
+            write = reply->tasks.front();
+        }
+        ASSERT_TRUE(reply);
+        if (expect_delete) {
+            ASSERT_EQ(reply->tasks.size(), 1u);
+            EXPECT_EQ(reply->tasks.front().action, KvcsAction::Delete);
+        } else {
+            EXPECT_TRUE(reply->tasks.empty());
+        }
+    };
+
+    // Real complete conflict (EEXIST + recheck -> INVALID_PARAMS,
+    // may_have_written=false): must NOT delete the existing foreign object.
+    run_case(ErrorCode::INVALID_PARAMS, false, false);
+    // Truncated object still failing eviction retries (-EAGAIN ->
+    // REPLICA_IS_NOT_READY, may_have_written=true): must still schedule DELETE
+    // cleanup.
+    run_case(ErrorCode::REPLICA_IS_NOT_READY, true, true);
+}
+
 TEST_F(MasterServiceHATest, KvcsExpiredWriteBeforeRecoveryQueuesDelete) {
     MasterService service(MasterServiceConfig::builder()
                               .set_enable_ha(true)
