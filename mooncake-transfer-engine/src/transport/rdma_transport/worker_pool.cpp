@@ -634,7 +634,9 @@ int WorkerPool::submitPostSend(
                  alt_dev_id < peer_segment_desc->devices.size(); ++alt_dev_id) {
                 if (alt_dev_id == (size_t)device_id ||
                     alt_dev_id >=
-                        peer_segment_desc->buffers[buffer_id].rkey.size()) {
+                        peer_segment_desc->buffers[buffer_id].rkey.size() ||
+                    peer_segment_desc->buffers[buffer_id].rkey[alt_dev_id] ==
+                        0) {
                     continue;
                 }
                 const auto &alt_path =
@@ -1390,7 +1392,9 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                      ++alt_dev_id) {
                     if (alt_dev_id == (size_t)device_id ||
                         alt_dev_id >=
-                            peer_segment_desc->buffers[buffer_id].rkey.size()) {
+                            peer_segment_desc->buffers[buffer_id].rkey.size() ||
+                        peer_segment_desc->buffers[buffer_id]
+                                .rkey[alt_dev_id] == 0) {
                         continue;
                     }
                     const auto &alt_path =
@@ -1501,8 +1505,9 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
             continue;
         }
         if (device_id >=
-            static_cast<int>(
-                local_segment_desc->buffers[buffer_id].lkey.size())) {
+                static_cast<int>(
+                    local_segment_desc->buffers[buffer_id].lkey.size()) ||
+            local_segment_desc->buffers[buffer_id].lkey[device_id] == 0) {
             continue;
         }
 
@@ -1818,7 +1823,8 @@ bool WorkerPool::hasAvailablePeerRailAlternative(
 
     for (size_t dev_id = 0; dev_id < peer_segment_desc->devices.size();
          ++dev_id) {
-        if (dev_id >= peer_segment_desc->buffers[buffer_id].rkey.size()) {
+        if (dev_id >= peer_segment_desc->buffers[buffer_id].rkey.size() ||
+            peer_segment_desc->buffers[buffer_id].rkey[dev_id] == 0) {
             continue;
         }
         const auto &peer_path = peer_segment_desc->internedNicPath(dev_id);

@@ -379,3 +379,50 @@ TEST(BufferRangeIndex, SelectDeviceMatchesLinearFirstMatch) {
     }
     EXPECT_GE(compared, 100000);
 }
+
+TEST(BufferRangeIndex, SelectDeviceSkipsZeroKeyHostOnlyNicOnGpuFallback) {
+    RdmaTransport::SegmentDesc desc;
+    ASSERT_EQ(
+        desc.topology.parse(
+            "{\"cpu:0\": [[\"mlx5_0\"], [\"mlx5_1\"]],"
+            " \"cuda:0\": [[\"mlx5_0\"], []],"
+            " \"cuda:1\": [[\"mlx5_1\"], []]}"),
+        0);
+    // Simulate RNIC 0 (mlx5_0) having no GPU DMA-BUF support: removed from
+    // cuda:* entries and left with zero lkey/rkey for GPU buffers.
+    ASSERT_EQ(desc.topology.disableDeviceForStoragePrefix("mlx5_0", "cuda:"),
+              0);
+
+    BufferDesc gpu_buf;
+    gpu_buf.name = "cuda:0";
+    gpu_buf.addr = 0x10000;
+    gpu_buf.length = 0x1000;
+    gpu_buf.lkey = {0, 0x11};
+    gpu_buf.rkey = {0, 0x22};
+    desc.buffers.push_back(gpu_buf);
+    desc.rebuildBufferRangeIndex();
+
+    for (int retry = 0; retry < 6; ++retry) {
+        int buffer_id = -1, device_id = -1;
+        ASSERT_EQ(RdmaTransport::selectDevice(&desc, 0x10000, 64, buffer_id,
+                                              device_id, retry),
+                  0);
+        EXPECT_EQ(buffer_id, 0);
+        EXPECT_EQ(device_id, 1);
+    }
+
+    // Even when a hint names the unkeyed host-only RNIC, fallback picks RNIC 1.
+    int buffer_id = -1, device_id = -1;
+    ASSERT_EQ(RdmaTransport::selectDevice(&desc, 0x10000, 64, "mlx5_0",
+                                          buffer_id, device_id),
+              0);
+    EXPECT_EQ(buffer_id, 0);
+    EXPECT_EQ(device_id, 1);
+
+    // If no RNIC has a non-zero key, selection fails cleanly.
+    desc.buffers[0].lkey = {0, 0};
+    desc.buffers[0].rkey = {0, 0};
+    EXPECT_EQ(
+        RdmaTransport::selectDevice(&desc, 0x10000, 64, buffer_id, device_id),
+        ERR_ADDRESS_NOT_REGISTERED);
+}

@@ -349,6 +349,12 @@ class RdmaContext {
     // READ/WRITE, so this does not change the transfer protocol.
     bool supportsRdmaAtomic() const { return supports_rdma_atomic_; }
 
+    // False when nvidia-peermem is unavailable and at least one GPU mapped to
+    // this RNIC does not support DMA-BUF. Host RDMA remains enabled, while GPU
+    // DMA-BUF registrations are skipped on this context (mr = nullptr) and the
+    // RNIC is excluded from GPU topology entries.
+    bool supportsGpuDmabuf() const { return gpu_dmabuf_supported_; }
+
    private:
     int openRdmaDevice(const std::string &device_name, uint8_t port,
                        int gid_index);
@@ -389,6 +395,7 @@ class RdmaContext {
 
     uint8_t port_ = 0;
     bool supports_rdma_atomic_ = true;
+    bool gpu_dmabuf_supported_ = true;
     uint32_t lid_ = 0;
     int gid_index_ = -1;
     int active_speed_ = -1;

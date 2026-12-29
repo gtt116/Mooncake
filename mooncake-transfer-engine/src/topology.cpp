@@ -1081,6 +1081,16 @@ int Topology::resolve() {
 }
 
 int Topology::disableDevice(const std::string &device_name) {
+    return disableDeviceForStoragePrefix(device_name, "");
+}
+
+int Topology::disableDeviceForStoragePrefix(const std::string &device_name,
+                                            std::string_view storage_prefix) {
+    auto matches_prefix = [storage_prefix](const std::string &storage_type) {
+        return storage_prefix.empty() ||
+               storage_type.rfind(storage_prefix, 0) == 0;
+    };
+
     int disabled_hca_index = -1;
     auto hca_iter = std::find(hca_list_.begin(), hca_list_.end(), device_name);
     if (hca_iter != hca_list_.end()) {
@@ -1088,16 +1098,24 @@ int Topology::disableDevice(const std::string &device_name) {
             static_cast<int>(std::distance(hca_list_.begin(), hca_iter));
     }
 
-    for (auto &record : matrix_) {
-        auto &preferred_hca = record.second.preferred_hca;
-        auto preferred_hca_iter =
-            std::find(preferred_hca.begin(), preferred_hca.end(), device_name);
-        if (preferred_hca_iter != preferred_hca.end())
-            preferred_hca.erase(preferred_hca_iter);
-        auto &avail_hca = record.second.avail_hca;
-        auto avail_hca_iter =
-            std::find(avail_hca.begin(), avail_hca.end(), device_name);
-        if (avail_hca_iter != avail_hca.end()) avail_hca.erase(avail_hca_iter);
+    // Only prune serialized matrix_ when disabling a device completely
+    // (storage_prefix empty). Prefix-scoped removal (e.g. GPU-only) leaves
+    // matrix_ intact so remote parse(toJson()) preserves the full HCA index
+    // table; remote GPU selection still skips zero-key NICs.
+    if (storage_prefix.empty()) {
+        for (auto &record : matrix_) {
+            auto &preferred_hca = record.second.preferred_hca;
+            auto preferred_hca_iter = std::find(preferred_hca.begin(),
+                                                preferred_hca.end(),
+                                                device_name);
+            if (preferred_hca_iter != preferred_hca.end())
+                preferred_hca.erase(preferred_hca_iter);
+            auto &avail_hca = record.second.avail_hca;
+            auto avail_hca_iter =
+                std::find(avail_hca.begin(), avail_hca.end(), device_name);
+            if (avail_hca_iter != avail_hca.end())
+                avail_hca.erase(avail_hca_iter);
+        }
     }
 
     if (disabled_hca_index < 0) return 0;
@@ -1107,6 +1125,7 @@ int Topology::disableDevice(const std::string &device_name) {
     // could compact indexes after a disabled device and make those arrays point
     // at the wrong RNIC.
     for (auto &record : resolved_matrix_) {
+        if (!matches_prefix(record.first)) continue;
         auto &preferred_hca = record.second.preferred_hca;
         preferred_hca.erase(
             std::remove(preferred_hca.begin(), preferred_hca.end(),
@@ -1122,6 +1141,7 @@ int Topology::disableDevice(const std::string &device_name) {
     }
     for (auto &local_entry : resolved_hca_peer_affinity_by_local_) {
         for (auto &storage_entry : local_entry.second) {
+            if (!matches_prefix(storage_entry.first)) continue;
             auto &candidates = storage_entry.second;
             candidates.erase(std::remove(candidates.begin(), candidates.end(),
                                          disabled_hca_index),
