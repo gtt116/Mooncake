@@ -775,9 +775,17 @@ class KvcsLowLevelDriver final : public KvcsDriver {
     template <typename Request>
     bool Valid(const Request& request) const {
         if (!IsKvcsKeyStringSafe(request.logical_key, config_.max_key_size) ||
-            request.size == 0 || request.size > config_.max_value_size ||
-            request.slices.empty() || request.slices.size() > INT_MAX)
+            request.size == 0 || request.slices.empty() ||
+            request.slices.size() > INT_MAX)
             return false;
+        if (request.size > config_.max_value_size) {
+            LOG_FIRST_N(ERROR, 10)
+                << "KVCS request size " << request.size
+                << " exceeds max_value_size " << config_.max_value_size
+                << " (key=" << request.logical_key
+                << "); increase MOONCAKE_KVCS_MAX_VALUE_SIZE";
+            return false;
+        }
         uint64_t size = 0;
         for (const auto& slice : request.slices) {
             if (!slice.ptr || !slice.size || slice.size > request.size - size ||

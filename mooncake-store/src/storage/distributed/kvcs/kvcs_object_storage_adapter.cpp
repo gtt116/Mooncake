@@ -569,8 +569,16 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         bool valid = true;
         for (int j = 0; j < request.iovcnt; ++j) {
             const auto& iov = request.iov[j];
-            if (!iov.iov_base || iov.iov_len == 0 ||
-                iov.iov_len > driver_->MaxValueSize() - size) {
+            if (!iov.iov_base || iov.iov_len == 0) {
+                valid = false;
+                break;
+            }
+            if (iov.iov_len > driver_->MaxValueSize() - size) {
+                LOG_FIRST_N(ERROR, 10)
+                    << "KVCS put size exceeds max_value_size "
+                    << driver_->MaxValueSize() << " (key=" << request.logical_key
+                    << ", accumulated=" << size << ", iov_len=" << iov.iov_len
+                    << "); increase MOONCAKE_KVCS_MAX_VALUE_SIZE";
                 valid = false;
                 break;
             }
@@ -661,9 +669,18 @@ KvcsObjectStorageAdapter::GetBatchWithDeadline(
         const auto& request = requests[i];
         auto key = EncodeKey(request.logical_key);
         if (!key || (!request.buffer && request.destinations.empty()) ||
-            request.size == 0 || request.size > driver_->MaxValueSize()) {
+            request.size == 0) {
             results[i] = tl::make_unexpected(key ? ErrorCode::INVALID_PARAMS
                                                  : key.error());
+            continue;
+        }
+        if (request.size > driver_->MaxValueSize()) {
+            LOG_FIRST_N(ERROR, 10)
+                << "KVCS get size " << request.size
+                << " exceeds max_value_size " << driver_->MaxValueSize()
+                << " (key=" << request.logical_key
+                << "); increase MOONCAKE_KVCS_MAX_VALUE_SIZE";
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
         KvcsIoRequest get{std::move(*key), {}, request.size, request.on_ready};
