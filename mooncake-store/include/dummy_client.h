@@ -4,7 +4,9 @@
 
 #include <atomic>
 #include <csignal>
+#include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
@@ -241,6 +243,14 @@ class DummyClient : public PyClient {
     std::optional<size_t> registered_ascend_buffer_remaining(
         void *buffer) const;
 #endif
+#if defined(USE_CUDA)
+    std::optional<size_t> registered_cuda_ipc_buffer_remaining(
+        void *buffer) const;
+    int register_cuda_ipc_buffer(void *buffer, size_t size,
+                                 const CudaIpcBufferHandle &handle);
+    int unregister_cuda_ipc_buffer(void *buffer);
+    int reregister_cuda_ipc_buffers();
+#endif
     std::optional<PreparedBuffer> prepare_buffer(void *buffer, size_t size,
                                                  bool copy_to_staging,
                                                  bool copy_back = false);
@@ -273,6 +283,15 @@ class DummyClient : public PyClient {
         BufferRegistrationMap &registrations, uintptr_t base);
     mutable std::mutex registered_external_buffers_mutex_;
     BufferRegistrationMap registered_external_buffers_;
+#if defined(USE_CUDA)
+    struct CudaIpcBufferRegistration {
+        size_t size = 0;
+        size_t references = 0;
+        CudaIpcBufferHandle handle{};
+    };
+    mutable std::shared_mutex registered_cuda_ipc_buffers_mutex_;
+    std::map<uintptr_t, CudaIpcBufferRegistration> registered_cuda_ipc_buffers_;
+#endif
 
     ErrorCode connect(const std::string &server_address);
 

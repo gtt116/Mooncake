@@ -159,6 +159,7 @@ CudaIpcBufferMapping::CudaIpcBufferMapping(
     CudaIpcBufferMapping &&other) noexcept
     : base_(std::exchange(other.base_, nullptr)),
       ptr_(std::exchange(other.ptr_, nullptr)),
+      allocation_size_(std::exchange(other.allocation_size_, 0)),
       device_id_(std::exchange(other.device_id_, -1)) {}
 
 CudaIpcBufferMapping &CudaIpcBufferMapping::operator=(
@@ -167,6 +168,7 @@ CudaIpcBufferMapping &CudaIpcBufferMapping::operator=(
         Close();
         base_ = std::exchange(other.base_, nullptr);
         ptr_ = std::exchange(other.ptr_, nullptr);
+        allocation_size_ = std::exchange(other.allocation_size_, 0);
         device_id_ = std::exchange(other.device_id_, -1);
     }
     return *this;
@@ -216,7 +218,7 @@ tl::expected<CudaIpcBufferMapping, ErrorCode> CudaIpcBufferMapping::Open(
     }
 
     auto *ptr = static_cast<char *>(base) + handle.offset;
-    return CudaIpcBufferMapping(base, ptr, handle.device_id);
+    return CudaIpcBufferMapping(base, ptr, allocation_size, handle.device_id);
 #else
     (void)handle;
     return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -238,6 +240,7 @@ void CudaIpcBufferMapping::Close() {
 #endif
     base_ = nullptr;
     ptr_ = nullptr;
+    allocation_size_ = 0;
     device_id_ = -1;
 }
 

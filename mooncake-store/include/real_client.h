@@ -20,6 +20,7 @@
 #include "common/client_buffer_allocation.h"
 #include "client_buffer.h"
 #include "client_service.h"
+#include "device/cuda_ipc_buffer.h"
 #include "device/cuda_ipc_buffer_handle.h"
 #include "mutex.h"
 #include "common/network.h"
@@ -665,6 +666,10 @@ class RealClient : public PyClient {
         const std::string &ipc_key_bytes, int32_t device_id,
         const UUID &client_id);
 
+    tl::expected<void, ErrorCode> cuda_ipc_shm_internal(
+        uint64_t dummy_base_addr, size_t mem_size,
+        const CudaIpcBufferHandle &handle, const UUID &client_id);
+
     tl::expected<void, ErrorCode> ascend_unmap_shm_internal(
         const UUID &client_id);
 
@@ -1207,15 +1212,39 @@ class RealClient : public PyClient {
         bool te_unregister_pending = false;
         bool is_ascend = false;
         bool is_ipc = false;
+        bool is_cuda_ipc = false;
+        bool cuda_ipc_te_registered = false;
         // Ascend physical device id from dummy (dummy-real RPC).
         int32_t device_id = kInvalidPhysicalDeviceId;
         uint64_t vmm_handle = 0;
         std::string ipc_key_data;
+        std::shared_ptr<device::CudaIpcBufferMapping> cuda_ipc_mapping;
+    };
+
+    struct CudaIpcHandleKey {
+        int32_t device_id = -1;
+        std::array<uint8_t, kCudaIpcHandleSize> handle{};
+
+        bool operator==(const CudaIpcHandleKey &other) const {
+            return device_id == other.device_id && handle == other.handle;
+        }
+    };
+
+    struct CudaIpcHandleKeyHash {
+        size_t operator()(const CudaIpcHandleKey &key) const noexcept {
+            size_t seed = std::hash<int32_t>{}(key.device_id);
+            std::string_view bytes(
+                reinterpret_cast<const char *>(key.handle.data()),
+                key.handle.size());
+            return seed ^ (std::hash<std::string_view>{}(bytes) + 0x9e3779b9 +
+                           (seed << 6) + (seed >> 2));
+        }
     };
 
     struct ShmContext {
         // List of all mapped shared memory for this client
         std::vector<MappedShm> mapped_shms;
+        bool mapped_shms_sorted = true;
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr;
         // Buffers held by dummy via acquire_buffer; keyed by dummy address
@@ -1224,6 +1253,10 @@ class RealClient : public PyClient {
     };
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
+    std::unordered_map<CudaIpcHandleKey,
+                       std::weak_ptr<device::CudaIpcBufferMapping>,
+                       CudaIpcHandleKeyHash>
+        open_cuda_ipc_mappings_;
 
     mutable std::shared_mutex registered_buffer_mutex_;
     struct BufferRegistrationRecord {

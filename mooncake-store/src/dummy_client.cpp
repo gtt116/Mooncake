@@ -178,7 +178,10 @@ constexpr bool can_invoke_when_disconnected() {
                               decltype(&RealClient::ascend_shm_internal)>> ||
            std::is_same_v<Method,
                           std::remove_reference_t<
-                              decltype(&RealClient::ascend_ipc_shm_internal)>>;
+                              decltype(&RealClient::ascend_ipc_shm_internal)>> ||
+           std::is_same_v<Method,
+                          std::remove_reference_t<
+                              decltype(&RealClient::cuda_ipc_shm_internal)>>;
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
@@ -759,6 +762,120 @@ std::optional<size_t> DummyClient::registered_ascend_buffer_remaining(
 }
 #endif
 
+#if defined(USE_CUDA)
+std::optional<size_t> DummyClient::registered_cuda_ipc_buffer_remaining(
+    void* buffer) const {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(buffer);
+    std::shared_lock<std::shared_mutex> lock(
+        registered_cuda_ipc_buffers_mutex_);
+    if (registered_cuda_ipc_buffers_.empty()) return std::nullopt;
+    auto it = registered_cuda_ipc_buffers_.upper_bound(address);
+    if (it == registered_cuda_ipc_buffers_.begin()) return std::nullopt;
+    --it;
+    if (address >= it->first && address - it->first <= it->second.size) {
+        return it->second.size - (address - it->first);
+    }
+    return std::nullopt;
+}
+
+int DummyClient::register_cuda_ipc_buffer(void* buffer, size_t size,
+                                          const CudaIpcBufferHandle& handle) {
+    if (buffer == nullptr || size == 0) return -1;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(buffer);
+    if (size > std::numeric_limits<uintptr_t>::max() - base) return -1;
+    const uintptr_t end = base + size;
+
+    std::unique_lock<std::shared_mutex> lock(
+        registered_cuda_ipc_buffers_mutex_);
+    auto it = registered_cuda_ipc_buffers_.lower_bound(base);
+    if (it != registered_cuda_ipc_buffers_.end() && it->first == base) {
+        if (it->second.size != size) {
+            LOG(ERROR) << "Conflicting CUDA IPC buffer registration at "
+                       << buffer;
+            return -1;
+        }
+        ++it->second.references;
+        return 0;
+    }
+    if (it != registered_cuda_ipc_buffers_.end() && it->first < end) {
+        LOG(ERROR) << "Overlapping CUDA IPC buffer registration at " << buffer;
+        return -1;
+    }
+    if (it != registered_cuda_ipc_buffers_.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.size > base) {
+            LOG(ERROR) << "Overlapping CUDA IPC buffer registration at "
+                       << buffer;
+            return -1;
+        }
+    }
+    lock.unlock();
+
+    auto ret = invoke_rpc<&RealClient::cuda_ipc_shm_internal, void>(
+        static_cast<uint64_t>(base), size, handle, client_id_);
+    if (!ret.has_value()) {
+        LOG(WARNING) << "Persistent CUDA IPC registration RPC failed for "
+                     << buffer << ", err=" << toString(ret.error())
+                     << "; falling back to external staging";
+        return -1;
+    }
+
+    lock.lock();
+    auto [ins_it, inserted] = registered_cuda_ipc_buffers_.emplace(
+        base, CudaIpcBufferRegistration{size, 1, handle});
+    if (!inserted) {
+        if (ins_it->second.size != size) return -1;
+        ++ins_it->second.references;
+    }
+    return 0;
+}
+
+int DummyClient::unregister_cuda_ipc_buffer(void* buffer) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(buffer);
+    std::unique_lock<std::shared_mutex> lock(
+        registered_cuda_ipc_buffers_mutex_);
+    auto it = registered_cuda_ipc_buffers_.find(base);
+    if (it == registered_cuda_ipc_buffers_.end()) return -2;
+    if (it->second.references > 1) {
+        --it->second.references;
+        return 0;
+    }
+    lock.unlock();
+
+    auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
+        static_cast<uint64_t>(base), client_id_);
+    if (ret.has_value() ||
+        (!ret.has_value() && (ret.error() == ErrorCode::INTERNAL_ERROR ||
+                              ret.error() == ErrorCode::INVALID_PARAMS))) {
+        lock.lock();
+        registered_cuda_ipc_buffers_.erase(base);
+    }
+    return to_py_ret(ret);
+}
+
+int DummyClient::reregister_cuda_ipc_buffers() {
+    std::vector<std::pair<uintptr_t, CudaIpcBufferRegistration>> entries;
+    {
+        std::shared_lock<std::shared_mutex> lock(
+            registered_cuda_ipc_buffers_mutex_);
+        entries.reserve(registered_cuda_ipc_buffers_.size());
+        for (const auto& [base, reg] : registered_cuda_ipc_buffers_) {
+            entries.emplace_back(base, reg);
+        }
+    }
+    for (const auto& [base, reg] : entries) {
+        auto ret = invoke_rpc<&RealClient::cuda_ipc_shm_internal, void>(
+            static_cast<uint64_t>(base), reg.size, reg.handle, client_id_);
+        if (!ret.has_value()) {
+            LOG(WARNING) << "Failed to re-register CUDA IPC buffer base="
+                         << base << ", err=" << toString(ret.error());
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
 std::optional<DummyClient::PreparedBuffer> DummyClient::prepare_buffer(
     void* buffer, size_t size, bool copy_to_staging, bool copy_back) {
     if (buffer == nullptr && size != 0) return std::nullopt;
@@ -767,6 +884,12 @@ std::optional<DummyClient::PreparedBuffer> DummyClient::prepare_buffer(
     }
 #if defined(USE_ASCEND_DIRECT)
     if (auto remaining = registered_ascend_buffer_remaining(buffer)) {
+        if (size > *remaining) return std::nullopt;
+        return PreparedBuffer{buffer, buffer, size, nullptr, false};
+    }
+#endif
+#if defined(USE_CUDA)
+    if (auto remaining = registered_cuda_ipc_buffer_remaining(buffer)) {
         if (size > *remaining) return std::nullopt;
         return PreparedBuffer{buffer, buffer, size, nullptr, false};
     }
@@ -877,6 +1000,59 @@ DummyClient::prepare_multi_buffers(
     if (all_buffers.size() != all_sizes.size()) return std::nullopt;
 
     PreparedMultiBuffers prepared;
+#if defined(USE_CUDA)
+    {
+        std::shared_lock<std::shared_mutex> lock(
+            registered_cuda_ipc_buffers_mutex_);
+        if (!registered_cuda_ipc_buffers_.empty()) {
+            prepared.dummy_buffers.resize(all_buffers.size());
+            bool all_direct = true;
+            uintptr_t last_base = 0;
+            size_t last_size = 0;
+            for (size_t i = 0; i < all_buffers.size() && all_direct; ++i) {
+                if (all_buffers[i].size() != all_sizes[i].size()) {
+                    return std::nullopt;
+                }
+                auto& row_out = prepared.dummy_buffers[i];
+                row_out.resize(all_buffers[i].size());
+                for (size_t j = 0; j < all_buffers[i].size(); ++j) {
+                    void* ptr = all_buffers[i][j];
+                    const size_t sz = all_sizes[i][j];
+                    if (ptr == nullptr) {
+                        if (sz != 0) return std::nullopt;
+                        row_out[j] = 0;
+                        continue;
+                    }
+                    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+                    if (last_size > 0 && addr >= last_base &&
+                        addr - last_base <= last_size &&
+                        sz <= last_size - (addr - last_base)) {
+                        row_out[j] = static_cast<uint64_t>(addr);
+                        continue;
+                    }
+                    auto it = registered_cuda_ipc_buffers_.upper_bound(addr);
+                    if (it == registered_cuda_ipc_buffers_.begin()) {
+                        all_direct = false;
+                        break;
+                    }
+                    --it;
+                    if (addr < it->first ||
+                        addr - it->first > it->second.size ||
+                        sz > it->second.size - (addr - it->first)) {
+                        all_direct = false;
+                        break;
+                    }
+                    last_base = it->first;
+                    last_size = it->second.size;
+                    row_out[j] = static_cast<uint64_t>(addr);
+                }
+            }
+            if (all_direct) {
+                return prepared;
+            }
+        }
+    }
+#endif
     prepared.dummy_buffers = void_ptr_rows_to_u64_nested(all_buffers);
     size_t total_buffers = 0;
     for (const auto& buffers : all_buffers) total_buffers += buffers.size();
@@ -1044,6 +1220,14 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
     auto shm = shm_helper_->get_shm(buffer);
     if (shm && is_device_buffer(buffer)) shm = nullptr;
     if (!shm) {
+#if defined(USE_CUDA)
+        if (auto exported = device::ExportCudaIpcBuffer(buffer, size);
+            exported.has_value()) {
+            if (register_cuda_ipc_buffer(buffer, size, *exported) == 0) {
+                return 0;
+            }
+        }
+#endif
         return register_external_buffer(buffer, size);
     }
     if (shm_helper_->is_hugepage()) {
@@ -1129,6 +1313,12 @@ int DummyClient::unregister_buffer(void* buffer) {
     auto shm = shm_helper_->get_shm(buffer);
     if (shm && is_device_buffer(buffer)) shm = nullptr;
     if (!shm) {
+#if defined(USE_CUDA)
+        const int cuda_rc = unregister_cuda_ipc_buffer(buffer);
+        if (cuda_rc != -2) {
+            return cuda_rc;
+        }
+#endif
         return unregister_external_buffer(buffer);
     }
     if (!shm->registered) {
@@ -2011,28 +2201,30 @@ std::vector<int> DummyClient::batch_get_into_multi_buffers(
         return std::vector<int>(keys.size(), toInt(ErrorCode::INTERNAL_ERROR));
     }
 
-    size_t prepared_index = 0;
-    for (size_t i = 0; i < all_sizes.size(); ++i) {
-        size_t remaining = 0;
-        const bool has_result = internal_results[i].has_value();
-        bool copy_succeeded = false;
-        if (has_result && internal_results[i].value() >= 0 &&
-            static_cast<uint64_t>(internal_results[i].value()) <=
-                std::numeric_limits<size_t>::max()) {
-            remaining = static_cast<size_t>(internal_results[i].value());
-            copy_succeeded = true;
-        }
-        for (size_t size : all_sizes[i]) {
-            const size_t copy_size = std::min(size, remaining);
-            if (!copy_from_staging(prepared->buffers[prepared_index],
-                                   copy_size)) {
-                copy_succeeded = false;
+    if (!prepared->buffers.empty()) {
+        size_t prepared_index = 0;
+        for (size_t i = 0; i < all_sizes.size(); ++i) {
+            size_t remaining = 0;
+            const bool has_result = internal_results[i].has_value();
+            bool copy_succeeded = false;
+            if (has_result && internal_results[i].value() >= 0 &&
+                static_cast<uint64_t>(internal_results[i].value()) <=
+                    std::numeric_limits<size_t>::max()) {
+                remaining = static_cast<size_t>(internal_results[i].value());
+                copy_succeeded = true;
             }
-            remaining -= copy_size;
-            ++prepared_index;
-        }
-        if (has_result && (!copy_succeeded || remaining != 0)) {
-            results[i] = toInt(ErrorCode::INTERNAL_ERROR);
+            for (size_t size : all_sizes[i]) {
+                const size_t copy_size = std::min(size, remaining);
+                if (!copy_from_staging(prepared->buffers[prepared_index],
+                                       copy_size)) {
+                    copy_succeeded = false;
+                }
+                remaining -= copy_size;
+                ++prepared_index;
+            }
+            if (has_result && (!copy_succeeded || remaining != 0)) {
+                results[i] = toInt(ErrorCode::INTERNAL_ERROR);
+            }
         }
     }
     const size_t total_bytes = sum_positive_results(results);
@@ -2149,6 +2341,13 @@ void DummyClient::ping_thread_main() {
                     }
                 }
 
+#if defined(USE_CUDA)
+                if (all_registered && reregister_cuda_ipc_buffers() != 0) {
+                    LOG(WARNING) << "Failed to re-register CUDA IPC buffers "
+                                    "during reconnection";
+                    all_registered = false;
+                }
+#endif
 #if defined(USE_ASCEND_DIRECT)
                 if (all_registered && globalConfig().ascend_agent_mode) {
                     if (globalConfig().ascend_use_fabric_mem &&

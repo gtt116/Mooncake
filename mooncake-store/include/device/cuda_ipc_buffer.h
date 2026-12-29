@@ -28,16 +28,24 @@ class CudaIpcBufferMapping {
     static tl::expected<CudaIpcBufferMapping, ErrorCode> Open(
         const CudaIpcBufferHandle &handle);
 
+    void *base() const { return base_; }
     void *ptr() const { return ptr_; }
+    size_t allocation_size() const { return allocation_size_; }
+    int32_t device_id() const { return device_id_; }
 
    private:
-    CudaIpcBufferMapping(void *base, void *ptr, int32_t device_id)
-        : base_(base), ptr_(ptr), device_id_(device_id) {}
+    CudaIpcBufferMapping(void *base, void *ptr, size_t allocation_size,
+                         int32_t device_id)
+        : base_(base),
+          ptr_(ptr),
+          allocation_size_(allocation_size),
+          device_id_(device_id) {}
 
     void Close();
 
     void *base_ = nullptr;
     void *ptr_ = nullptr;
+    size_t allocation_size_ = 0;
     int32_t device_id_ = -1;
 };
 

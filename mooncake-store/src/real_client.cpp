@@ -694,6 +694,26 @@ bool RealClient::map_dummy_buffer_to_real(const ShmContext &shm_ctx,
         }
         return true;
     }
+    if (shm_ctx.mapped_shms_sorted && shm_ctx.mapped_shms.size() > 8) {
+        auto it = std::upper_bound(
+            shm_ctx.mapped_shms.begin(), shm_ctx.mapped_shms.end(), dummy_addr,
+            [](uint64_t addr, const MappedShm &shm) {
+                return addr < shm.dummy_base_addr;
+            });
+        if (it != shm_ctx.mapped_shms.begin()) {
+            const auto &shm = *std::prev(it);
+            if (map_dummy_range_in_shm(shm, dummy_addr, 0, buf_size,
+                                       out_real)) {
+                last_hit_shm = &shm;
+                if (out_capacity) {
+                    *out_capacity =
+                        shm.shm_size - (dummy_addr - shm.dummy_base_addr);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
     for (const auto &shm : shm_ctx.mapped_shms) {
         if (map_dummy_range_in_shm(shm, dummy_addr, 0, buf_size, out_real)) {
             last_hit_shm = &shm;
@@ -2095,7 +2115,10 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
                 seg.spdk_registered = false;
             }
 #endif
-            if (seg.is_ascend) {
+            if (seg.is_cuda_ipc) {
+                seg.cuda_ipc_mapping.reset();
+                seg.cuda_ipc_te_registered = false;
+            } else if (seg.is_ascend) {
                 teardown_ascend_shm_buffer(seg);
             } else if (munmap(seg.shm_buffer, seg.shm_size) != 0) {
                 LOG(ERROR) << "Failed to unmap shm: " << seg.shm_name
@@ -2181,7 +2204,11 @@ ErrorCode RealClient::RetryQuarantinedShmsLocked() {
             it->spdk_registered = false;
         }
 #endif
-        if (munmap(it->shm_buffer, it->shm_size) != 0) {
+        if (it->is_cuda_ipc) {
+            it->cuda_ipc_mapping.reset();
+            it->cuda_ipc_te_registered = false;
+            it->shm_buffer = nullptr;
+        } else if (munmap(it->shm_buffer, it->shm_size) != 0) {
             LOG(ERROR) << "Failed to munmap quarantined shm: " << it->shm_name
                        << ", error: " << strerror(errno);
             ++it;
@@ -3415,7 +3442,21 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
     }
 #endif
 
-    context.mapped_shms.push_back(std::move(shm));
+    {
+        auto _shm_entry = std::move(shm);
+        if (context.mapped_shms_sorted && !context.mapped_shms.empty() &&
+            _shm_entry.dummy_base_addr < context.mapped_shms.back().dummy_base_addr) {
+            auto _pos = std::lower_bound(
+                context.mapped_shms.begin(), context.mapped_shms.end(),
+                _shm_entry.dummy_base_addr,
+                [](const MappedShm &a, uintptr_t addr) {
+                    return a.dummy_base_addr < addr;
+                });
+            context.mapped_shms.insert(_pos, std::move(_shm_entry));
+        } else {
+            context.mapped_shms.push_back(std::move(_shm_entry));
+        }
+    }
 
     LOG(INFO) << "Mapped new shared memory: " << shm_name
               << ", size: " << shm_size;
@@ -3445,6 +3486,23 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
                              context.mapped_shms.size());
     for (auto &shm : context.mapped_shms) {
         if (!shm.shm_buffer) {
+            continue;
+        }
+        if (shm.is_cuda_ipc) {
+            const bool te_ok =
+                !shm.cuda_ipc_te_registered ||
+                static_cast<bool>(
+                    client_->unregisterLocalMemory(shm.shm_buffer, true));
+            if (te_ok) {
+                shm.cuda_ipc_te_registered = false;
+                shm.cuda_ipc_mapping.reset();
+                shm.shm_buffer = nullptr;
+            } else {
+                shm.te_unregister_pending = true;
+                quarantine_shms_.push_back(std::move(shm));
+                shm.shm_buffer = nullptr;
+                failed = true;
+            }
             continue;
         }
         // Unregister with the transfer engine first: TE retains its region
@@ -3594,7 +3652,21 @@ tl::expected<void, ErrorCode> RealClient::ascend_shm_internal(
         context.client_buffer_allocator =
             ClientBufferAllocator::create(mapped_va, vmm_size, this->protocol);
     }
-    context.mapped_shms.push_back(std::move(region));
+    {
+        auto _shm_entry = std::move(region);
+        if (context.mapped_shms_sorted && !context.mapped_shms.empty() &&
+            _shm_entry.dummy_base_addr < context.mapped_shms.back().dummy_base_addr) {
+            auto _pos = std::lower_bound(
+                context.mapped_shms.begin(), context.mapped_shms.end(),
+                _shm_entry.dummy_base_addr,
+                [](const MappedShm &a, uintptr_t addr) {
+                    return a.dummy_base_addr < addr;
+                });
+            context.mapped_shms.insert(_pos, std::move(_shm_entry));
+        } else {
+            context.mapped_shms.push_back(std::move(_shm_entry));
+        }
+    }
 #endif
     return {};
 }
@@ -3671,7 +3743,21 @@ tl::expected<void, ErrorCode> RealClient::ascend_ipc_shm_internal(
             ClientBufferAllocator::create(mapped_va, mem_size, this->protocol);
     }
 
-    context.mapped_shms.push_back(std::move(region));
+    {
+        auto _shm_entry = std::move(region);
+        if (context.mapped_shms_sorted && !context.mapped_shms.empty() &&
+            _shm_entry.dummy_base_addr < context.mapped_shms.back().dummy_base_addr) {
+            auto _pos = std::lower_bound(
+                context.mapped_shms.begin(), context.mapped_shms.end(),
+                _shm_entry.dummy_base_addr,
+                [](const MappedShm &a, uintptr_t addr) {
+                    return a.dummy_base_addr < addr;
+                });
+            context.mapped_shms.insert(_pos, std::move(_shm_entry));
+        } else {
+            context.mapped_shms.push_back(std::move(_shm_entry));
+        }
+    }
     LOG(INFO) << "IPC memory mapped: dummy_addr=0x" << std::hex
               << dummy_base_addr << ", real_addr=" << mapped_va << std::dec
               << ", size=" << mem_size << ", device_id=" << device_id;
@@ -3707,6 +3793,130 @@ void RealClient::teardown_ascend_shm_buffer(MappedShm &shm) {
         shm.vmm_handle = 0;
         LOG(INFO) << "Free vmm mem suc.";
     }
+#endif
+}
+
+tl::expected<void, ErrorCode> RealClient::cuda_ipc_shm_internal(
+    uint64_t dummy_base_addr, size_t mem_size,
+    const CudaIpcBufferHandle &handle, const UUID &client_id) {
+#if defined(USE_CUDA)
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (mem_size == 0 || handle.size != mem_size || handle.device_id < 0 ||
+        dummy_base_addr >
+            std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(mem_size)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto &context = shm_contexts_[client_id];
+    const uintptr_t base_addr = static_cast<uintptr_t>(dummy_base_addr);
+    const uintptr_t end_addr = base_addr + mem_size;
+    for (const auto &region : context.mapped_shms) {
+        if (region.dummy_base_addr == base_addr &&
+            region.shm_size == mem_size && region.is_cuda_ipc) {
+            return {};
+        }
+        const uintptr_t other_end = region.dummy_base_addr + region.shm_size;
+        if (base_addr < other_end && region.dummy_base_addr < end_addr) {
+            LOG(ERROR) << "Overlapping CUDA IPC mapping for client_id="
+                       << client_id << ", dummy_base_addr=" << dummy_base_addr
+                       << ", size=" << mem_size;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    CudaIpcHandleKey handle_key{handle.device_id, handle.handle};
+    std::shared_ptr<device::CudaIpcBufferMapping> base_mapping;
+    if (auto it = open_cuda_ipc_mappings_.find(handle_key);
+        it != open_cuda_ipc_mappings_.end()) {
+        base_mapping = it->second.lock();
+        if (!base_mapping) {
+            open_cuda_ipc_mappings_.erase(it);
+        }
+    }
+    if (base_mapping) {
+        if (handle.offset > base_mapping->allocation_size() ||
+            mem_size > base_mapping->allocation_size() - handle.offset) {
+            LOG(ERROR) << "CUDA IPC offset/size exceeds cached allocation size";
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    } else {
+        auto opened = device::CudaIpcBufferMapping::Open(handle);
+        if (!opened) {
+            LOG(ERROR) << "Failed to open persistent CUDA IPC handle for "
+                          "client_id="
+                       << client_id << ", device=" << handle.device_id
+                       << ", error=" << toString(opened.error());
+            return tl::make_unexpected(opened.error());
+        }
+        base_mapping =
+            std::make_shared<device::CudaIpcBufferMapping>(std::move(*opened));
+        open_cuda_ipc_mappings_[handle_key] = base_mapping;
+    }
+
+    void *mapped_va =
+        static_cast<char *>(base_mapping->base()) + handle.offset;
+    bool te_registered = false;
+    auto reg_res = client_->RegisterLocalMemory(
+        mapped_va, mem_size, kWildcardLocation, false, true);
+    if (reg_res.has_value()) {
+        te_registered = true;
+    } else {
+        LOG(WARNING) << "RegisterLocalMemory skipped for CUDA IPC buffer va="
+                     << mapped_va << ", size=" << mem_size
+                     << ", err=" << toString(reg_res.error())
+                     << " (KVCS direct scatter still enabled)";
+    }
+
+    MappedShm region;
+    region.shm_name = "cuda_ipc_" + std::to_string(client_id.first) + "_" +
+                      std::to_string(client_id.second) + "_dev" +
+                      std::to_string(handle.device_id);
+    region.shm_buffer = mapped_va;
+    region.shm_size = mem_size;
+    region.dummy_base_addr = base_addr;
+    region.shm_addr_offset =
+        reinterpret_cast<uintptr_t>(mapped_va) - base_addr;
+    region.is_ipc = true;
+    region.is_cuda_ipc = true;
+    region.cuda_ipc_te_registered = te_registered;
+    region.device_id = handle.device_id;
+    region.cuda_ipc_mapping = std::move(base_mapping);
+
+    if (context.mapped_shms_sorted) {
+        auto pos = std::lower_bound(
+            context.mapped_shms.begin(), context.mapped_shms.end(), base_addr,
+            [](const MappedShm &shm, uintptr_t addr) {
+                return shm.dummy_base_addr < addr;
+            });
+        context.mapped_shms.insert(pos, std::move(region));
+    } else {
+        {
+        auto _shm_entry = std::move(region);
+        if (context.mapped_shms_sorted && !context.mapped_shms.empty() &&
+            _shm_entry.dummy_base_addr < context.mapped_shms.back().dummy_base_addr) {
+            auto _pos = std::lower_bound(
+                context.mapped_shms.begin(), context.mapped_shms.end(),
+                _shm_entry.dummy_base_addr,
+                [](const MappedShm &a, uintptr_t addr) {
+                    return a.dummy_base_addr < addr;
+                });
+            context.mapped_shms.insert(_pos, std::move(_shm_entry));
+        } else {
+            context.mapped_shms.push_back(std::move(_shm_entry));
+        }
+    }
+    }
+    return {};
+#else
+    (void)dummy_base_addr;
+    (void)mem_size;
+    (void)handle;
+    (void)client_id;
+    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 #endif
 }
 
@@ -3876,7 +4086,22 @@ tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
 
     // Unmap and clean up the shm
     if (shm_it->shm_buffer) {
-        if (shm_it->is_ascend) {
+        if (shm_it->is_cuda_ipc) {
+            const bool te_ok =
+                !shm_it->cuda_ipc_te_registered ||
+                static_cast<bool>(
+                    client_->unregisterLocalMemory(shm_it->shm_buffer, true));
+            if (te_ok) {
+                shm_it->cuda_ipc_te_registered = false;
+                shm_it->cuda_ipc_mapping.reset();
+                shm_it->shm_buffer = nullptr;
+            } else {
+                shm_it->te_unregister_pending = true;
+                quarantine_shms_.push_back(std::move(*shm_it));
+                shm_it->shm_buffer = nullptr;
+                unregister_failed = true;
+            }
+        } else if (shm_it->is_ascend) {
             teardown_ascend_shm_buffer(*shm_it);
         } else {
 #ifdef USE_ASCEND_DIRECT
