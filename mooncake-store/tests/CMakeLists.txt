@@ -352,7 +352,7 @@ add_test(
   NAME kvcs_multibuffer_checksum_test
   COMMAND
     dfs_sync_client_test
-    "--gtest_filter=ParallelGet/KvcsMultiBufferGetTest.ChecksumControlsDirectReadAndDestinationWrites/*"
+    "--gtest_filter=ParallelGet/KvcsMultiBufferGetTest.ChecksumControlsDirectReadAndDestinationWrites/*:KvcsTieringClientTest.BatchGetIntoAndGetIntoUseDirectKvcsIovRead"
 )
 set_tests_properties(kvcs_multibuffer_checksum_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")

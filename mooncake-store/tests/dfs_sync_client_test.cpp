@@ -618,6 +618,68 @@ TEST_P(KvcsMultiBufferGetTest, ChecksumControlsDirectReadAndDestinationWrites) {
 INSTANTIATE_TEST_SUITE_P(ParallelGet, KvcsMultiBufferGetTest,
                          ::testing::Values("", "true", "false"));
 
+TEST_F(KvcsTieringClientTest, BatchGetIntoAndGetIntoUseDirectKvcsIovRead) {
+    SetEnv("MOONCAKE_KVCS_IOV_READ", "true");
+    std::vector<std::string> values{"abcd", "1234", "wxyz"};
+    auto src = MakeSlices(values);
+    ASSERT_TRUE(writer_->Put("hot", src[0], DfsConfig()));
+    ASSERT_TRUE(writer_->Put("cold1", src[1], DfsOnlyConfig()));
+    ASSERT_TRUE(writer_->Put("cold2", src[2], DfsOnlyConfig()));
+    RealClient store;
+    ASSERT_NO_FATAL_FAILURE(InitStore(store));
+
+    // Mixed MEMORY + DFS + duplicate DFS keys via batch_get_into.
+    auto buffer = store.allocate_client_buffer(16);
+    ASSERT_TRUE(buffer);
+    auto* dst = static_cast<char*>(buffer->ptr());
+    const std::vector<std::string> keys{"cold1", "hot", "cold2", "cold1"};
+    const std::vector<void*> ptrs{dst, dst + 4, dst + 8, dst + 12};
+    const std::vector<size_t> sizes{4, 4, 4, 4};
+    EXPECT_EQ(store.batch_get_into(keys, ptrs, sizes),
+              (std::vector<int64_t>{4, 4, 4, 4}));
+    EXPECT_EQ(std::string_view(dst, 16), "1234abcdwxyz1234");
+    EXPECT_EQ(disk_->reads.load(), 2);
+
+    // Full-object single-key get_into.
+    char single[4]{};
+    EXPECT_EQ(store.get_into("cold2", single, sizeof(single)), 4);
+    EXPECT_EQ(std::string_view(single, 4), "wxyz");
+
+    // With zero temp-buffer capacity, staging reads fail with
+    // NO_AVAILABLE_HANDLE while direct KVCS IOV reads still succeed.
+    buffer.reset();
+    store.client_buffer_allocator_ = ClientBufferAllocator::create(0);
+    const bool checksum = ClientObjectChecksumConfig::IsEnabledAtFirstUse();
+    const int64_t no_handle = toInt(ErrorCode::NO_AVAILABLE_HANDLE);
+
+    char cold_dst[3][4]{};
+    const std::vector<std::string> cold_keys{"cold1", "cold2", "cold1"};
+    const std::vector<void*> cold_ptrs{cold_dst[0], cold_dst[1], cold_dst[2]};
+    const std::vector<size_t> cold_sizes{4, 4, 4};
+
+    SetEnv("MOONCAKE_KVCS_IOV_READ", "false");
+    EXPECT_EQ(store.batch_get_into(cold_keys, cold_ptrs, cold_sizes),
+              (std::vector<int64_t>{no_handle, no_handle, no_handle}));
+    EXPECT_EQ(store.get_into("cold2", single, sizeof(single)), no_handle);
+
+    SetEnv("MOONCAKE_KVCS_IOV_READ", "true");
+    std::memset(cold_dst, '?', sizeof(cold_dst));
+    std::memset(single, '?', sizeof(single));
+    if (checksum) {
+        EXPECT_EQ(store.batch_get_into(cold_keys, cold_ptrs, cold_sizes),
+                  (std::vector<int64_t>{no_handle, no_handle, no_handle}));
+        EXPECT_EQ(store.get_into("cold2", single, sizeof(single)), no_handle);
+    } else {
+        EXPECT_EQ(store.batch_get_into(cold_keys, cold_ptrs, cold_sizes),
+                  (std::vector<int64_t>{4, 4, 4}));
+        EXPECT_EQ(std::string_view(cold_dst[0], 4), "1234");
+        EXPECT_EQ(std::string_view(cold_dst[1], 4), "wxyz");
+        EXPECT_EQ(std::string_view(cold_dst[2], 4), "1234");
+        EXPECT_EQ(store.get_into("cold2", single, sizeof(single)), 4);
+        EXPECT_EQ(std::string_view(single, 4), "wxyz");
+    }
+}
+
 TEST_F(KvcsTieringClientTest, ForegroundReadsCanOutliveTheLookupLease) {
     using namespace std::chrono;
     std::vector<std::string> values{"aa", "bb"};
