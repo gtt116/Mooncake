@@ -35,6 +35,8 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
         int64_t deadline_ns) override;
     tl::expected<bool, ErrorCode> Exists(
         const std::string& logical_key) override;
+    tl::expected<bool, ErrorCode> Exists(const std::string& logical_key,
+                                         size_t expected_size) override;
     tl::expected<void, ErrorCode> Delete(
         const std::string& logical_key) override;
 

@@ -87,7 +87,11 @@ class KvcsDriver {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
-    // Successful items exist. Only OBJECT_NOT_FOUND permits a conditional put.
+    // Successful items exist with matching size. OBJECT_NOT_FOUND and
+    // DFS_PARTIAL_WRITE (stored size mismatch or corrupt header) may proceed to
+    // a conditional put so the backend can evict incomplete chunks or reject
+    // real size conflicts. Ordinary parameter errors (INVALID_PARAMS) do not
+    // proceed to BatchPut.
     virtual KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) {
         return KvcsIoResults(keys.size(),
                              tl::make_unexpected(ErrorCode::NOT_SUPPORTED));

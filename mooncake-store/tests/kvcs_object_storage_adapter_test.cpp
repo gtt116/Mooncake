@@ -40,6 +40,7 @@ class MemoryDriver final : public KvcsDriver {
     }
 
     bool short_result = false;
+    bool evict_truncated = false;
     size_t items_written = 0;
     size_t queries = 0;
     KvcsIoResults BatchQuery(std::span<const KvcsIoRequest> keys) override {
@@ -50,11 +51,13 @@ class MemoryDriver final : public KvcsDriver {
             const auto& key = keys[i].logical_key;
             if (key == EncodeKvcsKey("timeout")) {
                 results[i] = tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+            } else if (key == EncodeKvcsKey("einval")) {
+                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             } else if (!values_.contains(key)) {
                 results[i] = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
                 if (key == EncodeKvcsKey("race")) values_[key] = "win";
             } else if (keys[i].size && keys[i].size != values_.at(key).size()) {
-                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                results[i] = tl::unexpected(ErrorCode::DFS_PARTIAL_WRITE);
             }
         }
         return results;
@@ -66,6 +69,13 @@ class MemoryDriver final : public KvcsDriver {
         KvcsIoResults results;
         for (const auto& request : requests) {
             if (values_.contains(request.logical_key)) {
+                if (evict_truncated &&
+                    values_.at(request.logical_key).size() != request.size) {
+                    values_.erase(request.logical_key);
+                    results.emplace_back(
+                        tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY));
+                    continue;
+                }
                 results.emplace_back(
                     tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS));
                 continue;
@@ -621,6 +631,78 @@ TEST(KvcsObjectStorageAdapterTest, QueryBeforePutAndRecheckConflict) {
     EXPECT_EQ(adapter.Put("short", value).error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(d->put_calls(), 2u);
     EXPECT_TRUE(d->deleted_keys().empty());
+}
+
+TEST(KvcsObjectStorageAdapterTest,
+     PutForwardsSizeMismatchToEvictTruncatedObjectAndPreservesRealConflict) {
+    auto driver = std::make_unique<MemoryDriver>();
+    auto* d = driver.get();
+    KvcsObjectStorageAdapter adapter(std::move(driver));
+    ASSERT_TRUE(adapter.Init());
+
+    // Seed a shorter stored value to simulate either a truncated chunk or a
+    // genuine complete object with a different size.
+    ASSERT_TRUE(adapter.Put("trunc", "ab"));
+    ASSERT_TRUE(adapter.Put("conflict", "ab"));
+
+    std::string full = "abcd";
+    iovec full_iov{full.data(), full.size()};
+
+    // Case 1: Genuine complete object with different size -> BatchPut sees
+    // OBJECT_ALREADY_EXISTS, post-put probe still rejects with INVALID_PARAMS,
+    // and may_have_written is cleared.
+    bool conflict_written = true;
+    auto conflict_res =
+        adapter.PutBatch({{"conflict", &full_iov, 1, &conflict_written}});
+    ASSERT_EQ(conflict_res.size(), 1u);
+    ASSERT_FALSE(conflict_res[0]);
+    EXPECT_EQ(conflict_res[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(conflict_written);
+
+    // Case 2: Truncated chunk -> BatchPut triggers EFC eviction (-EAGAIN ->
+    // REPLICA_IS_NOT_READY) so the caller retries cleanly without tripping the
+    // circuit breaker or abandoning with INVALID_PARAMS.
+    d->evict_truncated = true;
+    auto evict_res = adapter.PutBatch({{"trunc", &full_iov, 1}});
+    ASSERT_EQ(evict_res.size(), 1u);
+    ASSERT_FALSE(evict_res[0]);
+    EXPECT_EQ(evict_res[0].error(), ErrorCode::REPLICA_IS_NOT_READY);
+
+    // Retry succeeds and stores the full value.
+    auto retry_res = adapter.PutBatch({{"trunc", &full_iov, 1}});
+    ASSERT_EQ(retry_res.size(), 1u);
+    ASSERT_TRUE(retry_res[0]);
+    std::string output(full.size(), '\0');
+    ASSERT_TRUE(adapter.Get("trunc", output.data(), output.size()));
+    EXPECT_EQ(output, full);
+
+    // Case 3: Ordinary parameter error from BatchQuery (INVALID_PARAMS) must
+    // NOT be forwarded to BatchPut and must leave may_have_written false.
+    const size_t puts_before_einval = d->put_calls();
+    bool einval_written = true;
+    auto einval_res =
+        adapter.PutBatch({{"einval", &full_iov, 1, &einval_written}});
+    ASSERT_EQ(einval_res.size(), 1u);
+    ASSERT_FALSE(einval_res[0]);
+    EXPECT_EQ(einval_res[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(einval_written);
+    EXPECT_EQ(d->put_calls(), puts_before_einval);
+
+    // Size-verified Exists (used by Recover) reports DFS_PARTIAL_WRITE on size
+    // mismatch (distinct from ordinary INVALID_PARAMS), and succeeds only when
+    // stored size matches expected_size.
+    auto exist_match = adapter.Exists("trunc", full.size());
+    ASSERT_TRUE(exist_match);
+    EXPECT_TRUE(*exist_match);
+    auto exist_mismatch = adapter.Exists("conflict", full.size());
+    ASSERT_FALSE(exist_mismatch);
+    EXPECT_EQ(exist_mismatch.error(), ErrorCode::DFS_PARTIAL_WRITE);
+    auto exist_einval = adapter.Exists("einval", full.size());
+    ASSERT_FALSE(exist_einval);
+    EXPECT_EQ(exist_einval.error(), ErrorCode::INVALID_PARAMS);
+    auto exist_absent = adapter.Exists("absent", full.size());
+    ASSERT_TRUE(exist_absent);
+    EXPECT_FALSE(*exist_absent);
 }
 
 #ifdef MOONCAKE_KVCS_TEST_NO_SDK

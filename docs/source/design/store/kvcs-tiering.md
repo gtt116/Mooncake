@@ -43,16 +43,23 @@ Only an M with a pending `WRITE` needs offload. Repeated commits, copies, promot
 
 ### Query before writing
 
-`KvcsDriver::BatchQuery` calls `kvcs_ll_batch_query`. Synchronous and asynchronous writes share [KvcsObjectStorageAdapter::PutBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_object_storage_adapter.cpp#L152-L175). Both paths omit the pre-write `BatchDelete`.
+`KvcsDriver::BatchQuery` dynamically resolves and prefers `kvcs_ll_batch_size`
+to validate the stored payload size against the expected object size, falling
+back to `kvcs_ll_batch_query` when the SDK symbol is absent (`0.6.0`) or the
+active EFC/backend reports `-ENOSYS` / `-ENOTSUP`. Synchronous and asynchronous
+writes share [KvcsObjectStorageAdapter::PutBatch](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-store/src/storage/distributed/kvcs/kvcs_object_storage_adapter.cpp#L152-L175). Both paths omit the pre-write `BatchDelete`.
 
 | Query result on the target | Action for each entry |
 | --- | --- |
-| `ok` | Reuse the object. Skip `BatchPut` entirely if every key hits. |
-| Confirmed `not_found` | Send only missing entries to `BatchPut` and return results in the original order. |
-| Timeout, service unavailable, or unexpected result count | Leave affected entries unwritten and unpublished. Retry or fail according to the error. |
-| `EEXIST` from a concurrent write after the query | Query again and apply the same reuse rules. |
+| Exact size match (`ok`) | Reuse the object. Skip `BatchPut` entirely if every key hits. |
+| Confirmed `not_found` | Send missing entries to `BatchPut` and return results in the original order. |
+| Stored size mismatch or corrupt header (`DFS_PARTIAL_WRITE`) | Forward to conditional `BatchPut` so EFC can evict truncated chunks (`-EAGAIN` → `REPLICA_IS_NOT_READY`, excluded from circuit-breaker failures) or reject complete size conflicts (`-EEXIST` → post-put recheck returns `INVALID_PARAMS` with `may_have_written=false`). |
+| Parameter error, timeout, service unavailable, or unexpected result count | Leave affected entries unwritten and unpublished. Retry or fail according to the error. |
+| `EEXIST` from a concurrent write after the query | Query again and apply the same reuse rules, rejecting persistent size mismatches with `INVALID_PARAMS`. |
 
-A low-level result of `total_size=0` means the backend omitted the length. It does not establish that the object is missing.
+When falling back to legacy `kvcs_ll_batch_query`, a result of `total_size=0`
+means the backend omitted the length; legacy queries cannot verify length on
+disk chunks that omit `total_size`.
 
 ## 3. Independent eviction and promotion
 
@@ -96,7 +103,7 @@ The master controls KVCS read routing and task scheduling. **Opening the breaker
 | `OPEN` | Suspend KVCS data I/O. Enter `HALF_OPEN` after a 10-second cooldown. When the breaker is forced open, probes only report status. |
 | `HALF_OPEN` | Rotate through nodes. On the same `mountpoint_index` as normal traffic, write a dedicated probe key, read and verify it, then delete it. Each probe has a one-second timeout. Close after three consecutive successful rounds. A failure restarts the cooldown. |
 
-Count SDK timeouts, connection failures, and unavailable services or mountpoints. Exclude ordinary misses, invalid arguments, insufficient capacity, and reads abandoned when the foreground budget expires. If a probe write fails solely because the disk is full, verify reads and cleanup first. Retry the write after space becomes available.
+Count SDK timeouts, connection failures, and unavailable services or mountpoints. Exclude ordinary misses, invalid arguments, insufficient capacity, per-key busy/eviction responses (`-EAGAIN` / `REPLICA_IS_NOT_READY`), size/header mismatch probes (`DFS_PARTIAL_WRITE`), and reads abandoned when the foreground budget expires. If a probe write fails solely because the disk is full, verify reads and cleanup first. Retry the write after space becomes available.
 
 | Operation while isolated | Behavior |
 | --- | --- |
@@ -170,7 +177,8 @@ With pipelined reads, the client records `batch_get_latency_us` after the last G
 
 The SDK operation timeout (`MOONCAKE_KVCS_OPERATION_TIMEOUT_MS`, 30 seconds by default) bounds K reads. A positive foreground budget can shorten it for `BatchGet`. On timeout, the client stops submitting new sub-batches and waits for outstanding calls to release their buffers. Affected keys return `RPC_TIMEOUT`. The foreground budget does not apply to promotions, probes or writes.
 
-`MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` determines how reads and writes split into sub-batches. As soon as one sub-batch completes, the client submits the next. All sub-batches in a `BatchGet` or `BatchPut` share a deadline that includes queue time. A single sub-batch or overlapping read destinations force serial execution. The write window applies only to objects confirmed missing by the pre-write query.
+`MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` determines how reads and writes split into sub-batches. As soon as one sub-batch completes, the client submits the next. All sub-batches in a `BatchGet` or `BatchPut` share a deadline that includes queue time. A single sub-batch or overlapping read destinations force serial execution. The write window applies only to objects confirmed missing or with a stored
+size/header mismatch from the pre-write query.
 
 Read and write windows use separate thread pools. To let the SDK process concurrent sub-batches, the default GET and SET worker counts each increase from one to eight. This increases thread and shared memory requirements. Set both counts to one to restore the previous worker counts.
 

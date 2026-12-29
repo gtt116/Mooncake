@@ -14,11 +14,14 @@ of the last source can leave the object without a DFS replica. Request
 Use `replica_num=0, dfs_replica_num=1` for DFS only.
 
 **A key always identifies the same bytes**, including across Upsert, Remove
-and recreation. The adapter queries `mc1:<hex(logical_key)>` and writes only
-confirmed misses. A concurrent create is queried again. A delete already
-sent before recreation may cause a cache miss. A confirmed miss removes the
-observed replica, preserving any memory copies. Storage errors alone do not
-invalidate a committed replica.
+and recreation. The adapter probes `mc1:<hex(logical_key)>` via
+`kvcs_ll_batch_size` when supported by the loaded SDK/EFC (falling back to
+`kvcs_ll_batch_query` on older SDKs or unsupported backends) and writes only
+confirmed misses or size-mismatched / corrupt-header entries so EFC can evict
+incomplete chunks or reject real size conflicts. A concurrent create is queried
+again. A delete already sent before recreation may cause a cache miss. A
+confirmed miss removes the observed replica, preserving any memory copies.
+Storage errors alone do not invalidate a committed replica.
 
 The Master evicts DFS independently of DRAM. Capacity comes from the selected
 `kvcs_ll_mp_stat` row. Index 0 denotes the whole pool. The existing DFS
@@ -71,9 +74,9 @@ The read and write windows overlap SDK calls, each with up to
 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` keys. A free slot immediately takes the next
 sub-batch. Calls within one `BatchGet` or `BatchPut` share a timeout, including
 queue time. A single sub-batch and reads with overlapping destinations run
-inline. Only keys confirmed missing by the pre-write query enter the write
-window. Each driver uses separate read and write pools. The SDK worker counts
-are independent of both windows. Both counts increased from 1 to 8 so the
+inline. Only keys confirmed missing or with a stored size/header mismatch enter the
+write window. Each driver uses separate read and write pools. The SDK worker
+counts are independent of both windows. Both counts increased from 1 to 8 so the
 SDK can process concurrent batches. This increases thread and shared memory
 usage. Set both to 1 to restore the previous worker counts.
 

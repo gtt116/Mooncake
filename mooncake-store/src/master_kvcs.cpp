@@ -453,14 +453,29 @@ void MasterService::CompleteKvcs(const UUID& client,
     if (current && !expired && w.task.action == KvcsAction::Recover && source &&
         KvcsManager::Now() < w.state.deadline_ms) {
         const bool missing = result.status == ErrorCode::OBJECT_NOT_FOUND;
+        // A size mismatch / corrupt header (DFS_PARTIAL_WRITE) on Recover
+        // indicates a truncated or conflicting object: keep
+        // may_have_written=true and switch to Write so PutBatch triggers EFC
+        // eviction on truncated chunks or confirms a foreign complete object
+        // conflict without deleting it.
+        const bool rewrite =
+            missing || result.status == ErrorCode::DFS_PARTIAL_WRITE;
         if (missing) w.may_have_written = false;
-        if (missing && BindKvcsMemory(*source, w.task, w.worker)) {
+        if (rewrite && BindKvcsMemory(*source, w.task, w.worker)) {
             w.task.action = KvcsAction::Write;
             w.attempts = 0;
         } else
             w.next = KvcsManager::Expiry(500);
         k.Queue(w);
         return;
+    }
+    if (current && !expired && w.task.action == KvcsAction::Write &&
+        result.status == ErrorCode::INVALID_PARAMS &&
+        !result.may_have_written) {
+        // PutBatch confirmed via EEXIST + post-put recheck that a complete
+        // object with a different size already owns this key (or rejected the
+        // request before writing); do not schedule a DELETE cleanup.
+        w.may_have_written = false;
     }
     if (current && !expired && w.attempts < 3 && source &&
         KvcsManager::Now() < w.state.deadline_ms && !TimedOut(result.status) &&

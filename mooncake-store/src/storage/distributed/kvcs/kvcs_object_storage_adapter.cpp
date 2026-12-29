@@ -597,12 +597,19 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         put_indices.push_back(i);
     }
 
-    auto query = [&](const auto& indices, const auto& batch) {
+    auto query = [&](const auto& indices, const auto& batch,
+                     bool map_mismatch_to_invalid) {
         RunKvcsBatch<void>(
             indices, results, [&] { return driver_->BatchQuery(batch); },
-            [](auto result, size_t) { return result; });
+            [map_mismatch_to_invalid](
+                auto result, size_t) -> tl::expected<void, ErrorCode> {
+                if (map_mismatch_to_invalid && !result &&
+                    result.error() == ErrorCode::DFS_PARTIAL_WRITE)
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                return result;
+            });
     };
-    query(put_indices, puts);
+    query(put_indices, puts, false);
 
     std::vector<KvcsIoRequest> pending;
     size_t reused = 0;
@@ -610,9 +617,18 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
     for (size_t i = 0; i < puts.size(); ++i) {
         const auto index = put_indices[i];
         if (results[index]) ++reused;
-        if (results[index] ||
-            results[index].error() != ErrorCode::OBJECT_NOT_FOUND)
-            continue;
+        // Forward only missing keys and size-mismatched / corrupt-header probes
+        // (DFS_PARTIAL_WRITE) to BatchPut: on a truncated disk chunk EFC evicts
+        // the broken object and returns -EAGAIN (REPLICA_IS_NOT_READY, so it
+        // fails without publishing metadata or tripping the circuit breaker),
+        // whereas on a real complete object with a different size EFC returns
+        // -EEXIST and the post-put probe below rejects it with INVALID_PARAMS.
+        // Ordinary parameter errors (INVALID_PARAMS) never enter BatchPut.
+        const bool should_put =
+            !results[index] &&
+            (results[index].error() == ErrorCode::OBJECT_NOT_FOUND ||
+             results[index].error() == ErrorCode::DFS_PARTIAL_WRITE);
+        if (!should_put) continue;
         pending.push_back(std::move(puts[i]));
         pending_indices.push_back(index);
         if (auto* flag = requests[index].may_have_written) *flag = true;
@@ -635,7 +651,7 @@ std::vector<tl::expected<void, ErrorCode>> KvcsObjectStorageAdapter::PutBatch(
         puts.push_back(std::move(pending[i]));
         put_indices.push_back(index);
     }
-    query(put_indices, puts);
+    query(put_indices, puts, true);
     VLOG(1) << "action=kvcs_put, reused=" << reused
             << ", written_bytes=" << written << ", conflicts=" << puts.size();
     return results;
@@ -728,10 +744,15 @@ KvcsObjectStorageAdapter::GetBatchWithDeadline(
 
 tl::expected<bool, ErrorCode> KvcsObjectStorageAdapter::Exists(
     const std::string& key) {
+    return Exists(key, 0);
+}
+
+tl::expected<bool, ErrorCode> KvcsObjectStorageAdapter::Exists(
+    const std::string& key, size_t expected_size) {
     if (!initialized_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     auto encoded = EncodeKey(key);
     if (!encoded) return tl::make_unexpected(encoded.error());
-    KvcsIoRequest request{std::move(*encoded), {}, 0};
+    KvcsIoRequest request{std::move(*encoded), {}, expected_size};
     auto results = driver_->BatchQuery({&request, 1});
     if (results.size() != 1)
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

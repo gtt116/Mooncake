@@ -1032,6 +1032,11 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::BatchLoad(
 
 tl::expected<bool, ErrorCode> DistributedStorageBackend::IsExist(
     const std::string& key) {
+    return IsExist(key, 0);
+}
+
+tl::expected<bool, ErrorCode> DistributedStorageBackend::IsExist(
+    const std::string& key, size_t expected_size) {
     if (!UsesObjectStorage()) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
@@ -1039,7 +1044,9 @@ tl::expected<bool, ErrorCode> DistributedStorageBackend::IsExist(
         LOG(ERROR) << "DistributedStorageBackend is not initialized";
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    return object_storage_adapter_->Exists(key);
+    return expected_size
+               ? object_storage_adapter_->Exists(key, expected_size)
+               : object_storage_adapter_->Exists(key);
 }
 
 tl::expected<bool, ErrorCode> DistributedStorageBackend::IsEnableOffloading() {
