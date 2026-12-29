@@ -205,7 +205,7 @@ and GPU performance evidence before enabling it in production.
 
 | Environment variable | Default | Accepted values | Effect |
 | --- | --- | --- | --- |
-| `MOONCAKE_KVCS_IOV_READ` | `false` | `true`, `false`, `1`, `0` | Pass full-object KVCS batch-read destinations to the SDK memory-constructor callback, including the GPU slices supplied by `batch_get_into_multi_buffers`. |
+| `MOONCAKE_KVCS_IOV_READ` | `false` | `true`, `false`, `1`, `0` | Pass full-object KVCS read destinations directly to the SDK memory-constructor callback for `batch_get_into_multi_buffers`, `batch_get_into`, and full-object `get_into` (both host and GPU buffers), bypassing `client_buffer_allocator_` staging. |
 | `MOONCAKE_KVCS_PIN_GET_IOV` | `true` | `true`, `false`, `1`, `0` | On the first GPU scatter read, attempt to register each SDK GET mapping once with `cudaHostRegisterPortable`. Has no effect without IOV reads. |
 
 Set these variables before creating the client and keep them fixed during its

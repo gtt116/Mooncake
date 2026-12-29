@@ -5015,6 +5015,20 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             return static_cast<int64_t>(total_size);
         }
 
+        if (replica.is_dfs_replica() && client_->SupportsKvcsScatterRead()) {
+            void *dst = static_cast<char *>(buffer) + dst_offset;
+            std::vector<mooncake::Slice> dst_slices{Slice{dst, total_size}};
+            auto filtered_qr =
+                FilterQueryResult(query_result, replica, verify_checksum);
+            auto get_result = client_->Get(key, filtered_qr, dst_slices);
+            if (!get_result) {
+                LOG(ERROR) << "DFS Get failed for key: " << key
+                           << " with error: " << toString(get_result.error());
+                return tl::unexpected(get_result.error());
+            }
+            return static_cast<int64_t>(total_size);
+        }
+
         if (replica.is_disk_replica() || replica.is_dfs_replica()) {
             // File-backed full read: use a contiguous temp buffer, then
             // scatter to the requested destination.
@@ -6772,6 +6786,7 @@ RealClient::batch_get_into_internal(
     std::vector<DiskKeyInfo> disk_operations;
     valid_operations.reserve(num_keys);
 
+    const bool kvcs_scatter_read = client_->SupportsKvcsScatterRead();
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
@@ -6854,9 +6869,11 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        if (replica.is_disk_replica() || replica.is_dfs_replica()) {
-            // File-backed replicas cannot safely read directly into arbitrary
-            // user buffers. Use a contiguous temp buffer, then scatter.
+        if (replica.is_disk_replica() ||
+            (replica.is_dfs_replica() && !kvcs_scatter_read)) {
+            // File-backed replicas without direct KVCS IOV read cannot safely
+            // read directly into arbitrary user buffers. Use a contiguous temp
+            // buffer, then scatter.
             disk_operations.emplace_back(
                 DiskKeyInfo{.key = key,
                             .original_index = i,
@@ -6867,7 +6884,8 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        // MEMORY / NOF: RDMA directly to user buffer.
+        // MEMORY / NOF, or DFS with direct KVCS IOV read: transfer directly
+        // into the caller's destination buffer.
         std::vector<Slice> key_slices;
         allocateSlices(key_slices, replica, buffers[i]);
         valid_operations.push_back(
