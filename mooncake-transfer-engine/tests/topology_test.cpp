@@ -314,6 +314,44 @@ TEST(ToplogyTest, ParseWithDeviceFilterMatchingNothing) {
     EXPECT_TRUE(topology.empty());
 }
 
+TEST(ToplogyTest, DisableDeviceForGpuPrefixPreservesHostAndIndices) {
+    const std::string gpu0 = GPU_PREFIX + "0";
+    const std::string gpu1 = GPU_PREFIX + "1";
+    const std::string json_str =
+        "{\"cpu:0\" : [[\"mlx5_0\"],[\"mlx5_1\"]],"
+        "\"" + gpu0 + "\" : [[\"mlx5_0\"],[\"mlx5_1\"]],"
+        "\"" + gpu1 + "\" : [[\"mlx5_1\"],[\"mlx5_0\"]]}";
+
+    mooncake::Topology topology;
+    ASSERT_EQ(topology.parse(json_str), 0);
+    const auto hcas_before = topology.getHcaList();
+    ASSERT_EQ(hcas_before, (std::vector<std::string>{"mlx5_0", "mlx5_1"}));
+
+    ASSERT_EQ(topology.disableDeviceForStoragePrefix("mlx5_0", GPU_PREFIX), 0);
+
+    // Global HCA list and indices stay stable.
+    EXPECT_EQ(topology.getHcaList(), hcas_before);
+    // Host entry still prefers mlx5_0 (index 0).
+    EXPECT_EQ(topology.selectDevice("cpu:0", 0), 0);
+    // GPU entries no longer route to mlx5_0 and resolve to mlx5_1 (index 1).
+    for (int retry = 0; retry < 4; ++retry) {
+        EXPECT_EQ(topology.selectDevice(gpu0, retry), 1);
+        EXPECT_EQ(topology.selectDevice(gpu1, retry), 1);
+    }
+
+    // GPU-only topology round-tripped through toJson()/parse() keeps the full
+    // HCA index table intact so remote rkey arrays stay index-aligned.
+    mooncake::Topology gpu_only;
+    ASSERT_EQ(gpu_only.parse("{\"" + gpu0 + "\" : [[\"mlx5_0\"],[]],"
+                             "\"" + gpu1 + "\" : [[\"mlx5_1\"],[]]}"),
+              0);
+    ASSERT_EQ(gpu_only.disableDeviceForStoragePrefix("mlx5_0", GPU_PREFIX), 0);
+    mooncake::Topology remote_copy;
+    ASSERT_EQ(remote_copy.parse(gpu_only.toString()), 0);
+    EXPECT_EQ(remote_copy.getHcaList(),
+              (std::vector<std::string>{"mlx5_0", "mlx5_1"}));
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

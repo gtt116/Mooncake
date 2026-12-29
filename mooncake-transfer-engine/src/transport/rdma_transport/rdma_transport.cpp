@@ -37,6 +37,7 @@
 #include "buffer_range_index.h"
 #include "common.h"
 #include "config.h"
+#include "cuda_alike.h"
 #include "hip_device_guard.h"
 #include "memory_location.h"
 #include "topology.h"
@@ -467,6 +468,23 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             if (held) transport->releaseKfdPinAnchor(addr);
         }
     } kfd_pin_anchor{this, addr, acquireKfdPinAnchor(addr, dmabuf_exp)};
+
+    if (dmabuf_exp.method == DmabufExport::Method::kDmabufReg) {
+        bool has_gpu_dmabuf_ctx = false;
+        for (const auto &context : context_list_) {
+            if (context && context->active() && context->supportsGpuDmabuf()) {
+                has_gpu_dmabuf_ctx = true;
+                break;
+            }
+        }
+        if (!has_gpu_dmabuf_ctx) {
+            LOG(ERROR) << "Cannot register GPU DMA-BUF memory " << addr
+                       << " length " << length
+                       << ": no active RNIC supports GPU DMA-BUF and "
+                          "nvidia-peermem is unavailable";
+            return ERR_CONTEXT;
+        }
+    }
 
     // Mooncake#2017: ibv_reg_mr silently truncates a registration to the device
     // max_mr_size, but the metadata would still advertise the full BufferDesc
@@ -1629,6 +1647,10 @@ int RdmaTransport::initializeRdmaResources() {
             placeholder->set_active(false);
             context_list_.push_back(std::move(placeholder));
         } else {
+            if (!context->supportsGpuDmabuf()) {
+                local_topology_->disableDeviceForStoragePrefix(device_name,
+                                                               GPU_PREFIX);
+            }
             context_list_.push_back(context);
         }
     }
@@ -1664,6 +1686,42 @@ bool isSelectableRdmaBuffer(
     return true;
 }
 
+bool bufferHasKeyForDevice(const TransferMetadata::BufferDesc &buffer,
+                           int device_id) {
+    if (device_id < 0) return false;
+    const size_t idx = static_cast<size_t>(device_id);
+    if (!buffer.lkey.empty() &&
+        (idx >= buffer.lkey.size() || buffer.lkey[idx] == 0)) {
+        return false;
+    }
+    if (!buffer.rkey.empty() &&
+        (idx >= buffer.rkey.size() || buffer.rkey[idx] == 0)) {
+        return false;
+    }
+    return true;
+}
+
+int pickKeyedTopologyDevice(RdmaTransport::SegmentDesc *desc,
+                            const TransferMetadata::BufferDesc &buffer,
+                            const std::string &location,
+                            std::string_view local_hca, int retry_count,
+                            bool by_local_hca) {
+    // retry_count == 0 picks randomly while retry_count >= 1 walks candidates
+    // deterministically, so try up to hca_count + 1 steps to guarantee full
+    // coverage of every candidate HCA.
+    const size_t max_attempts = desc->topology.getHcaList().size() + 1;
+    for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
+        const int r = retry_count + static_cast<int>(attempt);
+        const int device_id =
+            by_local_hca
+                ? desc->topology.selectDeviceByLocalHca(location, local_hca, r)
+                : desc->topology.selectDevice(location, r);
+        if (device_id < 0) break;
+        if (bufferHasKeyForDevice(buffer, device_id)) return device_id;
+    }
+    return -1;
+}
+
 int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
                        const TransferMetadata::BufferDesc &buffer,
                        uint64_t offset, std::string_view hint,
@@ -1671,11 +1729,11 @@ int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
                        bool by_local_hca) {
     if (by_local_hca) {
         const auto location = resolveBufferLocation(buffer, offset);
-        int device_id = desc->topology.selectDeviceByLocalHca(
-            location, local_hca, retry_count);
+        int device_id = pickKeyedTopologyDevice(desc, buffer, location,
+                                                local_hca, retry_count, true);
         if (device_id >= 0) return device_id;
-        return desc->topology.selectDeviceByLocalHca(kWildcardLocation,
-                                                     local_hca, retry_count);
+        return pickKeyedTopologyDevice(desc, buffer, kWildcardLocation,
+                                       local_hca, retry_count, true);
     }
 
     std::string location = buffer.name;
@@ -1690,14 +1748,18 @@ int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
     // location miss, making the wildcard attempt unreachable.
     if (!hint.empty()) {
         int device_id = desc->topology.getDeviceIndex(location, hint);
-        if (device_id >= 0) return device_id;
+        if (device_id >= 0 && bufferHasKeyForDevice(buffer, device_id))
+            return device_id;
         device_id = desc->topology.getDeviceIndex(kWildcardLocation, hint);
-        if (device_id >= 0) return device_id;
+        if (device_id >= 0 && bufferHasKeyForDevice(buffer, device_id))
+            return device_id;
     }
 
-    int device_id = desc->topology.selectDevice(location, retry_count);
+    int device_id = pickKeyedTopologyDevice(desc, buffer, location, {},
+                                            retry_count, false);
     if (device_id >= 0) return device_id;
-    return desc->topology.selectDevice(kWildcardLocation, retry_count);
+    return pickKeyedTopologyDevice(desc, buffer, kWildcardLocation, {},
+                                   retry_count, false);
 }
 
 int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
@@ -1726,7 +1788,8 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
                 by_local_hca ? buffer.lkey.size() : buffer.rkey.size();
             if (static_cast<size_t>(hint_device_id) < nkeys &&
                 (desc->devices.empty() ||
-                 static_cast<size_t>(hint_device_id) < desc->devices.size())) {
+                 static_cast<size_t>(hint_device_id) < desc->devices.size()) &&
+                bufferHasKeyForDevice(buffer, hint_device_id)) {
                 selected = hint_device_id;
             }
         }

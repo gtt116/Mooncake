@@ -831,6 +831,15 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
 #if defined(USE_MLU) || defined(USE_MACA) || defined(USE_CUDA) || \
     defined(USE_HIP_DMABUF) || defined(USE_SUPA)
     if (exp.method == DmabufExport::Method::kDmabufReg) {
+        if (!gpu_dmabuf_supported_) {
+            // Host-only RNIC: leave MR null (lkey/rkey read as 0) so
+            // heterogeneous topologies can still register GPU buffers on
+            // DMA-BUF-capable RNICs; RdmaTransport fails registration if no
+            // active RNIC supports GPU DMA-BUF and excludes this NIC from GPU
+            // routing.
+            mrMeta.mr = nullptr;
+            return 0;
+        }
         // #5015: a DMA-BUF MR whose start is 2^k-aligned (k >= 32) and whose
         // length exceeds 2^k wraps every 2^k bytes, so an RDMA READ/WRITE at
         // offset X silently lands at X mod 2^k. The wrap is below Mooncake:
@@ -959,6 +968,15 @@ int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access) {
     int ret = exportDmabuf(addr, length, exp);
     if (ret != 0) {
         return ret;
+    }
+    if (exp.method == DmabufExport::Method::kDmabufReg &&
+        !gpu_dmabuf_supported_) {
+        LOG(ERROR) << "Cannot register GPU DMA-BUF memory " << addr
+                   << " length " << length << " on " << device_name_
+                   << ": mapped GPU does not support DMA-BUF and "
+                      "nvidia-peermem is unavailable";
+        closeDmabufExport(exp);
+        return ERR_CONTEXT;
     }
     ret = registerMemoryRegion(addr, length, access, exp);
     closeDmabufExport(exp);
@@ -1559,6 +1577,9 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
         // not just GPUs listing it as preferred.  Runtime selection falls
         // back to avail_hca when a preferred NIC is disabled, so we must
         // validate both lists.
+        // If DMA-BUF is unsupported without nvidia-peermem, keep the RNIC open
+        // for host RDMA and exclude it from GPU DMA-BUF registration/routing.
+        gpu_dmabuf_supported_ = true;
         if (!globalConfig().with_nvidia_peermem) {
             std::vector<int> mapped_gpu_devices;
             if (engine_.local_topology_) {
@@ -1602,37 +1623,51 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
 #if defined(USE_CUDA) || defined(USE_SUPA)
                 CUresult result = cuInit(0);
                 if (result != CUDA_SUCCESS) {
-                    LOG(ERROR) << "Failed to initialize CUDA driver for RNIC "
-                               << device_name;
-                    goto cleanup_context_and_devices;
+                    LOG(WARNING)
+                        << "Failed to initialize CUDA driver for RNIC "
+                        << device_name
+                        << "; enabling host RDMA only (GPU Direct RDMA "
+                           "disabled)";
+                    gpu_dmabuf_supported_ = false;
                 }
 #endif
-                for (int gpu_device : mapped_gpu_devices) {
-                    CUdevice cuDevice;
-                    CUresult result = cuDeviceGet(&cuDevice, gpu_device);
-                    if (result != CUDA_SUCCESS) {
-                        LOG(ERROR) << "Failed to query GPU device "
-                                   << gpu_device << " for RNIC " << device_name;
-                        goto cleanup_context_and_devices;
-                    }
-                    int dmaBufSupported;
-                    result = cuDeviceGetAttribute(
-                        &dmaBufSupported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
-                        cuDevice);
-                    if (result != CUDA_SUCCESS) {
-                        LOG(ERROR)
-                            << "Failed to query GPU device attributes for "
-                            << "GPU device " << gpu_device << " and RNIC "
-                            << device_name;
-                        goto cleanup_context_and_devices;
-                    }
-                    if (!dmaBufSupported) {
-                        LOG(ERROR)
-                            << "DMA BUF supported required for GPU RDMA "
-                               "without "
-                               "nvidia-peermem on GPU device "
-                            << gpu_device << " mapped to RNIC " << device_name;
-                        goto cleanup_context_and_devices;
+                if (gpu_dmabuf_supported_) {
+                    for (int gpu_device : mapped_gpu_devices) {
+                        CUdevice cuDevice;
+                        CUresult result = cuDeviceGet(&cuDevice, gpu_device);
+                        if (result != CUDA_SUCCESS) {
+                            LOG(WARNING)
+                                << "Failed to query GPU device " << gpu_device
+                                << " for RNIC " << device_name
+                                << "; enabling host RDMA only (GPU Direct "
+                                   "RDMA disabled)";
+                            gpu_dmabuf_supported_ = false;
+                            break;
+                        }
+                        int dmaBufSupported = 0;
+                        result = cuDeviceGetAttribute(
+                            &dmaBufSupported,
+                            CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, cuDevice);
+                        if (result != CUDA_SUCCESS) {
+                            LOG(WARNING)
+                                << "Failed to query GPU device attributes for "
+                                << "GPU device " << gpu_device << " and RNIC "
+                                << device_name
+                                << "; enabling host RDMA only (GPU Direct "
+                                   "RDMA disabled)";
+                            gpu_dmabuf_supported_ = false;
+                            break;
+                        }
+                        if (!dmaBufSupported) {
+                            LOG(WARNING)
+                                << "GPU device " << gpu_device
+                                << " mapped to RNIC " << device_name
+                                << " does not support DMA-BUF and "
+                                   "nvidia-peermem is unavailable; enabling "
+                                   "host RDMA only (GPU Direct RDMA disabled)";
+                            gpu_dmabuf_supported_ = false;
+                            break;
+                        }
                     }
                 }
             }

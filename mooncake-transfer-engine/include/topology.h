@@ -92,6 +92,12 @@ class Topology {
 
     int disableDevice(const std::string &device_name);
 
+    // Removes device_name only from topology entries whose storage type starts
+    // with storage_prefix (e.g. GPU_PREFIX), keeping host entries and global
+    // HCA indices intact.
+    int disableDeviceForStoragePrefix(const std::string &device_name,
+                                      std::string_view storage_prefix);
+
     std::string toString() const;
 
     Json::Value toJson() const;
