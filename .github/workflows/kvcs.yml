@@ -1,4 +1,5 @@
 name: KVCS dual EFC
+run-name: KVCS dual EFC (SDK ${{ inputs.kvcs-sdk-version || '0.6.0' }}, EFC ${{ inputs.kvcs-image-version || '1.0.2' }})
 
 on:
   push:
@@ -16,10 +17,25 @@ on:
       - dependencies.sh
   pull_request:
     paths: *kvcs-paths
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      kvcs-sdk-version:
+        description: Published libkvcs version (x.y.z)
+        type: string
+        required: false
+        default: '0.6.0'
+      kvcs-image-version:
+        description: kvcs-efc and kvcs-go image version tag (x.y.z)
+        type: string
+        required: false
+        default: '1.0.2'
 
 permissions:
   contents: read
+
+env:
+  KVCS_SDK_VERSION: ${{ inputs.kvcs-sdk-version || '0.6.0' }}
+  KVCS_IMAGE_VERSION: ${{ inputs.kvcs-image-version || '1.0.2' }}
 
 jobs:
   kvcs:
@@ -38,6 +54,11 @@ jobs:
 
       - name: Prepare loop devices and images
         run: |
+          [[ $KVCS_SDK_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected kvcs-sdk-version in x.y.z format"; exit 1; }
+          [[ $KVCS_IMAGE_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected kvcs-image-version in x.y.z format"; exit 1; }
+          mock_soname="libkvcsmock.so.${KVCS_SDK_VERSION%%.*}"
+          echo "KVCS_MOCK_SONAME=$mock_soname" >> "$GITHUB_ENV"
+          export KVCS_MOCK_SONAME="$mock_soname"
           test -c /dev/loop-control || sudo modprobe loop
           # The default builder needs the containerd image store for GHA caching.
           if ! docker info --format '{{json .DriverStatus}}' | grep -Fq io.containerd.snapshotter.v1; then
@@ -59,15 +80,18 @@ jobs:
           context: .
           file: scripts/ci/kvcs/Dockerfile
           target: deps
-          build-args: BASE_IMAGE=local/mooncake-kvcs-ci:base
+          build-args: |
+            BASE_IMAGE=local/mooncake-kvcs-ci:base
+            KVCS_SDK_VERSION=${{ env.KVCS_SDK_VERSION }}
           tags: local/mooncake-kvcs-ci:deps
           load: true
-          cache-from: type=gha,scope=kvcs-deps
-          cache-to: type=gha,scope=kvcs-deps,mode=max
+          cache-from: type=gha,scope=kvcs-deps-${{ env.KVCS_SDK_VERSION }}
+          cache-to: type=gha,scope=kvcs-deps-${{ env.KVCS_SDK_VERSION }},mode=max
 
       - name: Build Mooncake and tests
         run: |
           docker build --build-arg BUILD_BASE=local/mooncake-kvcs-ci:deps \
+            --build-arg "KVCS_SDK_VERSION=$KVCS_SDK_VERSION" \
             -t local/mooncake-kvcs-ci:tests -f Dockerfile ../../..
 
       - name: Run all nine KVCS groups including mixed GET overlap and timeout isolation

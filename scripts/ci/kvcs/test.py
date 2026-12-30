@@ -334,6 +334,15 @@ def encoded(key):
     return "mc1:" + key.encode().hex()
 
 
+def decode_bytes_field(value: str) -> bytes:
+    if value in ("online", "offline") or value.startswith("efc-"):
+        return value.encode()
+    try:
+        return base64.b64decode(value, validate=True)
+    except Exception:
+        return value.encode()
+
+
 def location(name):
     (item,) = query("key-query", "--ns", "ll", "--key", name)["results"]
     code = item["status"]["code"]
@@ -344,7 +353,7 @@ def location(name):
     ), item
     (shard,) = item["shards"]
     (replica,) = shard["replicas"]
-    return base64.b64decode(replica["nodeId"]).decode().split(":")[0]
+    return decode_bytes_field(replica["nodeId"]).decode().split(":")[0]
 
 
 def direct(node, name, missing=False):
@@ -434,17 +443,18 @@ def overlap() -> None:
 def cold():
     def registered():
         return {
-            base64.b64decode(n["nodeId"])
+            decode_bytes_field(n["nodeId"])
             for n in query("node-list").get("nodes", [])
             if n["isPlacementCandidate"]
             and int(n["totalBytes"]) > 0
-            and base64.b64decode(n["nodeStatus"]) == b"online"
+            and decode_bytes_field(n["nodeStatus"]) == b"online"
         } == {b"efc-a:22101", b"efc-b:22102"}
 
     wait(registered)
+    expected_efc_ver = f"v{os.environ.get('KVCS_IMAGE_VERSION', '1.0.2')}".encode()
     for node in ("efc-a", "efc-b"):
         assert re.search(rb"pool\.enabled\s+= true", compose("logs", node))
-        assert b"v1.0.2" in compose("exec", "-T", node, "kvcs_cli", "--version")
+        assert expected_efc_ver in compose("exec", "-T", node, "kvcs_cli", "--version")
     for node in "ab":
         key = PROJECT + "-cold-" + node
         name = encoded(key)

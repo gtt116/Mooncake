@@ -39,8 +39,11 @@ class KVCSWheelsTest(unittest.TestCase):
             "conclusion": "success",
         }
 
-    def step(self, job):
+    def step(self, job, *, kvcs_version=None):
         step = next(s for s in self.jobs[job]["steps"] if "run" in s)
+        default_sdk = self.workflow["on"]["workflow_dispatch"]["inputs"][
+            "kvcs-sdk-version"
+        ]["default"]
         return subprocess.run(
             ["bash", "-eo", "pipefail", "-c", step["run"]],
             cwd=self.root / step.get("working-directory", "."),
@@ -51,7 +54,7 @@ class KVCSWheelsTest(unittest.TestCase):
                 "RUN_ID": "123",
                 "GITHUB_RUN_ID": "123",
                 "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
-                "KVCS_VERSION": self.workflow["env"]["KVCS_VERSION"],
+                "KVCS_VERSION": default_sdk if kvcs_version is None else kvcs_version,
                 "RUN_DATA": json.dumps(self.run_data),
                 "PATH": f"{self.root}:{os.environ['PATH']}",
             },
@@ -63,17 +66,31 @@ class KVCSWheelsTest(unittest.TestCase):
     def test_manual_only(self):
         self.assertEqual(self.workflow["on"]["push"]["branches"], ["kvcs/*"])
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        inputs = self.workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["kvcs-sdk-version"]["default"], "0.6.0")
+        self.assertEqual(inputs["run-id"]["default"], "")
+        self.assertEqual(
+            self.workflow["env"]["KVCS_VERSION"],
+            "${{ inputs.kvcs-sdk-version || '0.6.0' }}",
+        )
         self.assertEqual(
             self.jobs["publish"]["if"],
-            "github.repository == 'gtt116/Mooncake' && github.event_name == 'workflow_dispatch'",
+            "github.repository == 'gtt116/Mooncake' && "
+            "github.event_name == 'workflow_dispatch' && inputs.run-id != ''",
         )
         self.assertIn(
             "github.event.pull_request.head.repo.full_name", self.jobs["build"]["if"]
         )
-        self.assertEqual(self.jobs["bundle"]["if"], "github.event_name == 'push'")
-        self.assertEqual(
-            self.jobs["build"]["steps"][-1]["if"], "github.event_name == 'push'"
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && inputs.run-id == ''",
+            self.jobs["build"]["if"],
         )
+        build_and_upload = (
+            "github.event_name == 'push' || "
+            "(github.event_name == 'workflow_dispatch' && inputs.run-id == '')"
+        )
+        self.assertEqual(self.jobs["bundle"]["if"], build_and_upload)
+        self.assertEqual(self.jobs["build"]["steps"][-1]["if"], build_and_upload)
 
     def test_reject_incomplete_or_mixed_bundle(self):
         wheel = next(self.wheels.glob("*.whl"))
@@ -82,13 +99,13 @@ class KVCSWheelsTest(unittest.TestCase):
         wheel.with_name(wheel.name.replace("0.3.14", "0.3.15")).write_bytes(b"other")
         self.assertNotEqual(self.step("bundle").returncode, 0)
 
-    def test_promote_only_verified_push_artifacts(self):
+    def test_promote_only_verified_build_artifacts(self):
         gh = self.root / "gh"
         gh.write_text(
             """#!/bin/bash
 case "$1 $2" in
     'api repos/gtt116/Mooncake/actions/runs/123') echo "$RUN_DATA" ;;
-    'run download') test "$3" = 123 && test "$5" = kvcs-wheels-0.6.0 ;;
+    'run download') test "$3" = 123 && test "$5" = "kvcs-wheels-$KVCS_VERSION" ;;
     'release create') printf '%s\\n' "$@" > ../published ;;
     *) exit 1 ;;
 esac
@@ -112,6 +129,16 @@ esac
                 self.assertFalse(published.exists())
                 self.run_data[field] = old
 
+        for bad_sdk in ("1.0.6-rc1", "1.0.6\nother", "latest"):
+            with self.subTest(bad_sdk=bad_sdk):
+                self.assertNotEqual(
+                    self.step("build", kvcs_version=bad_sdk).returncode, 0
+                )
+                self.assertNotEqual(
+                    self.step("publish", kvcs_version=bad_sdk).returncode, 0
+                )
+                self.assertFalse(published.exists())
+
         result = self.step("publish")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = published.read_text().splitlines()
@@ -120,6 +147,14 @@ esac
         self.assertIn("--prerelease", args)
         self.assertIn("--latest=false", args)
         self.assertEqual(set(args[-5:]), {p.name for p in self.wheels.iterdir()})
+
+        published.unlink()
+        self.run_data["event"] = "workflow_dispatch"
+        result = self.step("publish", kvcs_version="1.0.6")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = published.read_text().splitlines()
+        self.assertEqual(args[2], f"0.3.14-{SHA[:12]}-kvcs1.0.6-cu13")
+        self.assertIn("KVCS 1.0.6", args[args.index("--title") + 1])
 
         published.unlink()
         next(self.wheels.glob("*.whl")).write_bytes(b"broken")
