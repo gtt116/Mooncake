@@ -423,23 +423,32 @@ The build checks that Mooncake uses the base image's RDMA libraries and configur
 ### KVCS CUDA 13 wheels
 
 In `gtt116/Mooncake`, pushes to `kvcs/*` run **KVCS Mooncake wheels**.
-The `kvcs-wheels-0.6.0` artifact contains `SHA256SUMS` and four wheels for
-CPython 3.12 and 3.14 on Linux x86-64 and ARM64. Install the system
-`libkvcs` 0.6.0 package alongside the wheel. Matching same-repository PRs
-build and verify the wheels without publishing.
+The `kvcs-wheels-<kvcs-sdk-version>` artifact (default `0.6.0`) contains
+`SHA256SUMS` and four wheels for CPython 3.12 and 3.14 on Linux x86-64 and
+ARM64. Install the matching system `libkvcs` package alongside the wheel.
+Matching same-repository PRs build and verify the wheels without publishing.
 
-To publish a tested build, open **KVCS Mooncake wheels** in Actions and select
-**Run workflow**. Enter the successful push run's numeric ID from its URL
-(`/actions/runs/<id>`) before the artifact expires. For a run with ID
-`123456789`, the equivalent CLI command is
+To manually build wheels for a specific `libkvcs` version (for example `1.0.6`),
+open **KVCS Mooncake wheels** in Actions, select **Run workflow**, set
+`kvcs-sdk-version`, and leave `run-id` empty:
 
 ```bash
-gh workflow run kvcs-wheels.yml -R gtt116/Mooncake --ref main -f run-id=123456789
+gh workflow run kvcs-wheels.yml -R gtt116/Mooncake --ref kvcs/v0.3.14 -f kvcs-sdk-version=1.0.6
+```
+
+To publish a tested `kvcs/*` build (from either a `push` run or a manual build
+run), select **Run workflow** and enter the successful build run's numeric ID
+from its URL (`/actions/runs/<id>`) along with its `kvcs-sdk-version` before
+the artifact expires. For a `0.6.0` run with ID `123456789`, the equivalent CLI
+command is
+
+```bash
+gh workflow run kvcs-wheels.yml -R gtt116/Mooncake --ref kvcs/v0.3.14 -f run-id=123456789 -f kvcs-sdk-version=0.6.0
 ```
 
 This manual step verifies the checksums and attaches the original files to a
-GitHub prerelease tagged `<version>-<sha12>-kvcs0.6.0-cu13`. It leaves the
-latest release, PyPI and Docker image publication unchanged.
+GitHub prerelease tagged `<version>-<sha12>-kvcs<kvcs-sdk-version>-cu13`. It
+leaves the latest release, PyPI and Docker image publication unchanged.
 
 ## Advanced Compile Options
 The following options can be passed to `cmake ..`.

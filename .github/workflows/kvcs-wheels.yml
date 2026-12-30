@@ -1,5 +1,5 @@
 name: KVCS Mooncake wheels
-run-name: ${{ inputs.run-id && format('Publish KVCS wheels from run {0}', inputs.run-id) || format('Build KVCS wheels for {0}', github.head_ref || github.ref_name) }}
+run-name: ${{ inputs.run-id && format('Publish KVCS {0} wheels from run {1}', inputs.kvcs-sdk-version || '0.6.0', inputs.run-id) || format('Build KVCS {0} wheels for {1}', inputs.kvcs-sdk-version || '0.6.0', github.head_ref || github.ref_name) }}
 
 on:
   push:
@@ -16,22 +16,29 @@ on:
       - mooncake-wheel/**
   workflow_dispatch:
     inputs:
-      run-id:
-        description: Successful kvcs/* push run ID to publish as a prerelease
+      kvcs-sdk-version:
+        description: Published libkvcs version (x.y.z)
         type: string
-        required: true
+        required: false
+        default: '0.6.0'
+      run-id:
+        description: Successful kvcs/* build run ID to publish as a prerelease (leave empty to build)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  KVCS_VERSION: '0.6.0'
+  KVCS_VERSION: ${{ inputs.kvcs-sdk-version || '0.6.0' }}
 
 jobs:
   build:
     if: >-
       github.repository == 'gtt116/Mooncake' &&
       (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.run-id == '') ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
     strategy:
       fail-fast: false
@@ -50,6 +57,7 @@ jobs:
         env:
           PYTHON_VERSION: ${{ matrix.python }}
         run: |
+          [[ $KVCS_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected an SDK version in x.y.z format"; exit 1; }
           file=docker/mooncake.Dockerfile
           cuda=$(sed -n 's/^ARG CUDA_VERSION=//p' "$file")
           ubuntu=$(sed -n 's/^ARG UBUNTU_VERSION=//p' "$file")
@@ -68,7 +76,7 @@ jobs:
           [[ ${#wheels[@]} == 1 && -s ${wheels[0]} &&
              ${wheels[0]##*/} == mooncake_transfer_engine_cuda13-*-"$abi"-"$abi"-manylinux_2_35_"$(uname -m)".whl ]]
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run-id == '')
         with:
           name: native-${{ matrix.runner }}-${{ matrix.python }}
           path: ${{ runner.temp }}/kvcs-wheel/*.whl
@@ -78,7 +86,7 @@ jobs:
           overwrite: true
 
   bundle:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run-id == '')
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -100,7 +108,7 @@ jobs:
             done
           done
           sha256sum -- *.whl > SHA256SUMS
-          echo "To publish these wheels, dispatch KVCS Mooncake wheels with run-id $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
+          echo "To publish these wheels, dispatch KVCS Mooncake wheels with run-id $GITHUB_RUN_ID and kvcs-sdk-version $KVCS_VERSION." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: kvcs-wheels-${{ env.KVCS_VERSION }}
@@ -109,13 +117,13 @@ jobs:
           overwrite: true
 
   publish:
-    if: github.repository == 'gtt116/Mooncake' && github.event_name == 'workflow_dispatch'
+    if: github.repository == 'gtt116/Mooncake' && github.event_name == 'workflow_dispatch' && inputs.run-id != ''
     permissions:
       actions: read
       contents: write
     runs-on: ubuntu-24.04
     steps:
-      - name: Publish the selected push build without rebuilding
+      - name: Publish the selected build without rebuilding
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,12 +131,14 @@ jobs:
           RUN_ID: ${{ inputs.run-id }}
         run: |
           [[ $RUN_ID =~ ^[1-9][0-9]*$ ]] || { echo "::error::Expected a numeric run ID"; exit 1; }
+          [[ $KVCS_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected an SDK version in x.y.z format"; exit 1; }
           sha=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -er '
             select(.head_repository.full_name == env.GH_REPO and
                    .path == ".github/workflows/kvcs-wheels.yml" and
-                   .event == "push" and .conclusion == "success" and
+                   (.event == "push" or .event == "workflow_dispatch") and
+                   .conclusion == "success" and
                    (.head_branch | test("^kvcs/[^/]+$"))) | .head_sha') || {
-            echo "::error::Select a successful KVCS Mooncake wheels push run from kvcs/*"
+            echo "::error::Select a successful KVCS Mooncake wheels build run from kvcs/*"
             exit 1
           }
           gh run download "$RUN_ID" -n "kvcs-wheels-$KVCS_VERSION" -D wheels
